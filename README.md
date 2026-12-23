@@ -117,7 +117,7 @@ python examples/minimal_agent.py
 
 ### 3. Robotics Showcase (Powered by `infal-harness`)
 
-See [**Infal Demo 13 — Voice AI Robot Brain & `RoArm-M2-S` Safety Console**](https://github.com/unfalltable/infal/tree/main/examples/13-voice-ai-robot-brain) (`38/38` offline regression + `13/13` live DeepSeek adversarial tests, `0` crashes):
+See [**Infal Demo 13 — Voice AI Robot Brain & `RoArm-M2-S` Safety Console**](https://github.com/unfalltable/infal/tree/main/examples/13-voice-ai-robot-brain) (`41/41` offline regression + `13/13` live DeepSeek adversarial tests, `0` crashes):
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/unfalltable/infal/main/docs/assets/demo13-voice-ai-robot-zh.gif" alt="Infal Demo 13 Voice AI Robot Brain powered by infal-harness" width="95%">
