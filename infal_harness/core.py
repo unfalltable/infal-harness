@@ -46,6 +46,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .composer import PlanComposer
 from .distillation import SkillDistiller
+from .governance import GovernanceKernelBridge
 from .guards import ExecutionGuardPipeline
 
 
@@ -474,6 +475,7 @@ class SkillVaultManager:
         self._init_schema()
         self._priv_key: Optional[Path] = None
         self._pub_key: Optional[Path] = None
+        self.governance: Optional[Any] = None
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -942,13 +944,33 @@ class SkillVaultManager:
             constitution_sha256=constitution_sha256,
             static_auditor=static_auditor,
         )
-        if not reg["ok"]:
-            return {"ok": False, "error": "Merged skill failed Infal gate; originals preserved untouched", "gate_result": reg}
-
         combined_reuse = sum(int(r["reuse_count"]) for r in existing_rows)
+        tcb_cnt = int(reg.get("tcb_invariants", 0)) if reg["ok"] else 0
+        if self.governance is not None and self.kernel.available():
+            verdict = self.governance.decide_consolidation(
+                source_count=len(existing_rows),
+                total_reuse_count=combined_reuse,
+                merge_verified_ok=bool(reg["ok"]),
+                tcb_invariants=tcb_cnt,
+            )
+            if not verdict.get("allow"):
+                if reg["ok"]:
+                    self.archive_or_remove_skill(reg["skill_id"], delete_files=True)
+                return {
+                    "ok": False,
+                    "error": f"Governance kernel rejected consolidation ({verdict.get('code')}); originals preserved untouched",
+                    "governance_verdict": verdict,
+                    "gate_result": reg,
+                }
+            inherited_reuse = int(verdict.get("inherited_reuse", max(1, combined_reuse)))
+        else:
+            if not reg["ok"]:
+                return {"ok": False, "error": "Merged skill failed Infal gate; originals preserved untouched", "gate_result": reg}
+            inherited_reuse = max(1, combined_reuse)
+
         self._conn.execute(
             "UPDATE skills SET reuse_count = ? WHERE skill_id = ?",
-            (max(1, combined_reuse), reg["skill_id"]),
+            (inherited_reuse, reg["skill_id"]),
         )
         archived_ids = [str(r["skill_id"]) for r in existing_rows]
         self._conn.execute(
@@ -960,7 +982,7 @@ class SkillVaultManager:
             "ok": True,
             "merged_skill_id": reg["skill_id"],
             "archived_skills": archived_ids,
-            "inherited_reuse_count": combined_reuse,
+            "inherited_reuse_count": inherited_reuse,
             "tcb_invariants": reg["tcb_invariants"],
         }
 
@@ -1043,11 +1065,13 @@ class ConstitutionGovernor:
         profile_file: Path,
         kernel: InfalKernelBridge,
         vault: SkillVaultManager,
+        governance: Optional[Any] = None,
     ) -> None:
         self.constitution_file = Path(constitution_file)
         self.profile_file = Path(profile_file)
         self.kernel = kernel
         self.vault = vault
+        self.governance = governance
         self.pending: Optional[ConstitutionProposal] = None
 
     def load_profile(self) -> Dict[str, Any]:
@@ -1116,12 +1140,30 @@ class ConstitutionGovernor:
         human_confirmed: bool = False,
         static_auditor: Optional[Callable[[str], List[str]]] = None,
     ) -> Dict[str, Any]:
-        if not human_confirmed:
-            raise PermissionError("SEPARATION_OF_POWERS_BLOCKED: Execution AI cannot modify the constitution without explicit human_confirmed=True sign-off.")
-        if self.pending is None or self.pending.proposal_id != proposal_id:
-            raise ValueError(f"Unknown pending proposal_id: {proposal_id}")
-
-        prop = self.pending
+        prop = self.pending if (self.pending is not None and self.pending.proposal_id == proposal_id) else None
+        # Delegate Separation-of-Powers + verification admission to the signed `.infal` governance kernel!
+        if self.governance is not None and self.kernel.available():
+            title_len = len(str(prop.l1_rule.get("title", "")).strip()) if prop is not None else 0
+            pre_ok = bool(prop.verification.get("ok")) if prop is not None else False
+            verdict = self.governance.decide_constitution_upgrade(
+                human_confirmed=human_confirmed,
+                pre_verified=pre_ok,
+                title_len=title_len,
+                has_proposal_id=bool(proposal_id and prop is not None),
+            )
+            if not verdict.get("allow"):
+                code = str(verdict.get("code") or "GOVERNANCE_DENIED")
+                reason = str(verdict.get("reason") or "")
+                if code == "SEPARATION_OF_POWERS_BLOCKED":
+                    raise PermissionError(f"{code}: Execution AI cannot modify the constitution without explicit human_confirmed=True sign-off ({reason}).")
+                if prop is None:
+                    raise ValueError(f"Unknown pending proposal_id: {proposal_id}")
+                return {"ok": False, "error": f"{code}: {reason}", "governance_verdict": verdict}
+        else:
+            if not human_confirmed:
+                raise PermissionError("SEPARATION_OF_POWERS_BLOCKED: Execution AI cannot modify the constitution without explicit human_confirmed=True sign-off.")
+            if prop is None:
+                raise ValueError(f"Unknown pending proposal_id: {proposal_id}")
         base_src = self.constitution_file.read_text(encoding="utf-8")
         cand_src = self._assemble_candidate(base_src, prop.l2_infal_method, prop.l2_infal_test)
         tmp = self.constitution_file.parent / "_cand_governor_approve.infal"
@@ -1192,21 +1234,27 @@ class InfalHarness:
         self.kernel = InfalKernelBridge(infal_bin=infal_bin, work_dir=self.workspace_dir)
         self.memory = MemoryStore(self.db_path, max_working_turns=max_working_turns)
         self.vault = SkillVaultManager(self.vault_dir, self.db_path, self.kernel, embed_fn=embed_fn)
-        self.constitution = ConstitutionGovernor(self.constitution_file, self.profile_file, self.kernel, self.vault)
-        self.distiller = SkillDistiller(self.vault, self.kernel)
+        self.governance = GovernanceKernelBridge(self.workspace_dir / "governance", self.db_path, self.kernel, self.vault)
+        self.vault.governance = self.governance
+        self.constitution = ConstitutionGovernor(
+            self.constitution_file, self.profile_file, self.kernel, self.vault, governance=self.governance
+        )
+        self.distiller = SkillDistiller(self.vault, self.kernel, governance=self.governance)
         self.composer = PlanComposer(self.memory)
-        self.guards = ExecutionGuardPipeline(max_retries=1)
+        self.guards = ExecutionGuardPipeline(max_retries=1, governance=self.governance)
 
     def stats(self) -> Dict[str, Any]:
         return {
             "memory": self.memory.stats(),
             "vault": self.vault.stats(),
+            "governance_kernel": self.governance.stats(),
             "distilled_count": self.distiller.distilled_count,
             "ephemeral_cleaned_count": self.distiller.ephemeral_cleaned_count,
             "composed_tasks_executed": self.composer.composed_tasks_executed,
         }
 
     def close(self) -> None:
+        self.governance.close()
         self.memory.close()
         self.vault.close()
 

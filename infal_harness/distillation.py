@@ -197,9 +197,10 @@ class SkillDistiller:
         running, then immediately removes ephemeral `.infal` / `.ibc.json` files without bloating the Vault.
     """
 
-    def __init__(self, vault: Any, kernel: Any) -> None:
+    def __init__(self, vault: Any, kernel: Any, governance: Optional[Any] = None) -> None:
         self.vault = vault
         self.kernel = kernel
+        self.governance = governance
         self.ephemeral_cleaned_count: int = 0
         self.distilled_count: int = 0
 
@@ -228,6 +229,15 @@ class SkillDistiller:
         auditor = static_auditor if static_auditor is not None else (lambda s: audit_no_hardcoded_literals(s))
         audit_errs = auditor(source_code)
         if audit_errs:
+            if self.governance is not None and self.kernel.available():
+                verdict = self.governance.decide_distillation(
+                    scope_is_atomic=(parsed_scope == SkillScope.ATOMIC_REUSABLE),
+                    audit_error_count=len(audit_errs),
+                    verified_ok=False,
+                    tcb_invariants=0,
+                    runtime_healthy=False,
+                )
+                return {"ok": False, "stage": "constitution_audit", "errors": audit_errs, "persisted": False, "governance_verdict": verdict}
             return {"ok": False, "stage": "constitution_audit", "errors": audit_errs, "persisted": False}
 
         # Ephemeral one-off path: verify through real Infal check + test + Ed25519/TCB, execute, then clean!
@@ -248,6 +258,19 @@ class SkillDistiller:
                 if not sig["ok"]:
                     return {"ok": False, "stage": "ed25519_tcb", "detail": sig, "persisted": False}
 
+                tcb_cnt = int(sig.get("invariantsPassed", 12))
+                gov_verdict: Optional[Dict[str, Any]] = None
+                if self.governance is not None and self.kernel.available():
+                    gov_verdict = self.governance.decide_distillation(
+                        scope_is_atomic=False,
+                        audit_error_count=0,
+                        verified_ok=True,
+                        tcb_invariants=tcb_cnt,
+                        runtime_healthy=True,
+                    )
+                    if not gov_verdict.get("allow_exec"):
+                        return {"ok": False, "stage": "governance_kernel", "persisted": False, "governance_verdict": gov_verdict}
+
                 exec_res: Dict[str, Any] = {"ok": True, "skipped": True}
                 if execute_now:
                     exec_res = self.kernel.run_file(eph_src, args=args, timeout=timeout)
@@ -258,7 +281,8 @@ class SkillDistiller:
                     "scope": parsed_scope.value,
                     "persisted": False,
                     "ephemeral_cleaned": True,
-                    "tcb_invariants": sig.get("invariantsPassed", 12),
+                    "tcb_invariants": tcb_cnt,
+                    "governance_verdict": gov_verdict,
                     "execution": exec_res,
                 }
             finally:
@@ -280,24 +304,41 @@ class SkillDistiller:
             return {**reg, "scope": parsed_scope.value, "persisted": False}
 
         exec_res = {"ok": True, "skipped": True}
+        runtime_ok = True
         if execute_now:
             exec_res = self.vault.verify_and_execute_skill(safe_id, args=args, timeout=timeout)
-            if not exec_res["ok"]:
-                # Anti-poisoning: do NOT leave a runtime-crashing newly distilled skill active in the Vault!
-                self.vault.archive_or_remove_skill(safe_id, delete_files=True)
-                return {
-                    "ok": False,
-                    "stage": "runtime_execution",
-                    "skill_id": safe_id,
-                    "scope": parsed_scope.value,
-                    "persisted": False,
-                    "execution": exec_res,
-                }
+            runtime_ok = bool(exec_res["ok"])
+
+        gov_verdict = None
+        should_persist = runtime_ok
+        if self.governance is not None and self.kernel.available():
+            gov_verdict = self.governance.decide_distillation(
+                scope_is_atomic=True,
+                audit_error_count=0,
+                verified_ok=True,
+                tcb_invariants=int(reg.get("tcb_invariants", 12)),
+                runtime_healthy=runtime_ok,
+            )
+            should_persist = bool(gov_verdict.get("persist"))
+
+        if not should_persist:
+            # Anti-poisoning: do NOT leave a runtime-crashing or governance-rejected skill active in the Vault!
+            self.vault.archive_or_remove_skill(safe_id, delete_files=True)
+            return {
+                "ok": False,
+                "stage": "runtime_execution" if not runtime_ok else "governance_kernel",
+                "skill_id": safe_id,
+                "scope": parsed_scope.value,
+                "persisted": False,
+                "governance_verdict": gov_verdict,
+                "execution": exec_res,
+            }
 
         self.distilled_count += 1
         return {
             **reg,
             "scope": parsed_scope.value,
             "persisted": True,
+            "governance_verdict": gov_verdict,
             "execution": exec_res,
         }

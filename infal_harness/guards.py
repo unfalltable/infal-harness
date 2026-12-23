@@ -56,8 +56,9 @@ class ExecutionGuardPipeline:
       pre_interlocks -> run verified Infal skill -> post_verifiers (+ bounded auto-retry recovery).
     """
 
-    def __init__(self, max_retries: int = 1) -> None:
+    def __init__(self, max_retries: int = 1, governance: Optional[Any] = None) -> None:
         self.max_retries = max(0, int(max_retries))
+        self.governance = governance
         self._pre_interlocks: List[Tuple[str, PreInterlockFn]] = []
         self._post_verifiers: List[Tuple[str, PostVerifierFn]] = []
         self._before_retry: Optional[BeforeRetryFn] = None
@@ -151,25 +152,45 @@ class ExecutionGuardPipeline:
                     "execution": last_exec,
                 }
 
-            if failed_v.should_retry and retries_done < self.max_retries:
+            estop_active = bool(post_snap.get("estop") or (isinstance(post_snap.get("arm"), dict) and post_snap["arm"].get("estop")))
+            allow_retry = False
+            retry_verdict: Optional[Dict[str, Any]] = None
+            if self.governance is not None:
+                retry_verdict = self.governance.decide_retry(
+                    retries_done=retries_done,
+                    declared_max_retries=self.max_retries,
+                    recoverable=bool(failed_v.should_retry),
+                    estop_active=estop_active,
+                )
+                allow_retry = bool(retry_verdict.get("retry"))
+            else:
+                allow_retry = (not estop_active) and bool(failed_v.should_retry) and (retries_done < self.max_retries)
+
+            if allow_retry:
                 retries_done += 1
                 if self._before_retry is not None:
                     self._before_retry(context, failed_v, retries_done)
                 continue
 
+            fail_code = (
+                str(retry_verdict.get("code"))
+                if (retry_verdict is not None and retry_verdict.get("code") == "ABORT_ESTOP_ACTIVE")
+                else (failed_v.code or "POST_VERIFY_FAILED")
+            )
             stages.append({
                 "name": failed_v.stage_name or f"🚨 闭环校验失败 ({failed_name})",
                 "ok": False,
                 "ms": 0.0,
-                "code": failed_v.code or "POST_VERIFY_FAILED",
+                "code": fail_code,
                 "detail": failed_v.message,
             })
             return {
                 "ok": False,
                 "blocked": True,
-                "error_code": failed_v.code or "POST_VERIFY_FAILED",
+                "error_code": fail_code,
                 "error": failed_v.message,
                 "stages": stages,
                 "retries": retries_done,
+                "governance_verdict": retry_verdict,
                 "execution": last_exec,
             }

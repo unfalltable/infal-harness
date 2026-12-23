@@ -38,6 +38,7 @@ flowchart TB
         C["PlanComposer (COMPOSE Multi-Step Orchestrator + Live Re-Sensing)"]
         G["ExecutionGuardPipeline (pre_interlocks -> run -> post_verifiers + retry)"]
         K["ConstitutionGovernor (L1/L2/L3 Separation of Powers + Invalidation Cascade)"]
+        GK["Self-Hosted governance_kernel.infal (PROVED + 192 Property Cases + Ed25519/TCB 12/12)"]
     end
 
     subgraph Kernel["Infal Verifiable Kernel (infal CLI / FastVM / 943-LOC MIT TCB)"]
@@ -76,7 +77,7 @@ All numbers below are measured locally using the real `infal` v0.60.0 binary (no
 |---|---|---|
 | **1,000+ Skill Vault Scale (`H04`)** | `1,003` skills → Top-6 local BM25+CJK recall in **`31–36 ms`**, target ranked **`#1`**, planner context strictly capped at **`2,415 chars`** (`O(1)`); GC archives `803` stale skills; duplicate cluster scanner detects overlapping pairs | `python tests/test_infal_harness.py` |
 | **Hybrid Semantic Vector RRF (`H06`)** | Zero-lexical-overlap synonym query (`"把容器挪走"` → `skill_pick_blue_cup`) ranked **`#1`** (`sim=1.0`, `0.22 ms`) via optional `embed_fn` Reciprocal Rank Fusion | `python tests/test_infal_harness.py` |
-| **Full Harness Verification (`H01–H11`)** | **`11/11 PASSED`** in **`~2.2 s`** (real `infal check/test/sign/verify` `12/12` TCB, disk tamper block, 500-episode restart persistence, anti-hardcoding, dynamic re-sensing `COMPOSE`, ephemeral auto-clean, guard retry) | `python tests/test_infal_harness.py` |
+| **Full Harness Verification (`H01–H13`)** | **`13/13 PASSED`** in **`~5 s`** (real `infal check/test/sign/verify` `12/12` TCB, disk tamper block on skills AND on `governance_kernel.infal` itself, 500-episode restart persistence, anti-hardcoding, dynamic re-sensing `COMPOSE`, ephemeral auto-clean, `.infal`-capped retry guard) | `python tests/test_infal_harness.py` |
 | **Live DeepSeek Robotics Stress (`S1–S10`)** | Powered [Infal Demo 13](https://github.com/unfalltable/infal/tree/main/examples/13-voice-ai-robot-brain) across **`21` live `deepseek-chat` commands** (incl. 2-step move+stack & 3-step swap) → distilled into ONLY **`3` pure parameterized atomic skills** (`0` hardcoded coords, `0` composite skills added, `1` ephemeral cleaned, **`2.5×` faster** on composite task `S4`, **`13/13` PASS, `0` crashes**) | See [Demo 13 README](https://github.com/unfalltable/infal/tree/main/examples/13-voice-ai-robot-brain) |
 
 ---
@@ -124,7 +125,19 @@ See [**Infal Demo 13 — Voice AI Robot Brain & `RoArm-M2-S` Safety Console**](h
 
 ---
 
-## Test Suite (`H01–H11`)
+## Self-Hosted Verifiable Governance Kernel (`governance_kernel.infal`)
+
+`infal-harness` intentionally separates **Host Plumbing (Python stdlib + SQLite WAL)** from **Security-Critical Governance Verdicts (written in Infal itself)**:
+- [infal_harness/policies/governance_kernel.infal](infal_harness/policies/governance_kernel.infal) (`PROVED` + `6/6` specs + `192` property test cases + Ed25519 + 943-LOC MIT TCB `12/12`) decides:
+  1. **Separation of Powers** (`裁决宪法升级权责分离`): Execution AI can NEVER self-approve constitution upgrades;
+  2. **Task ≠ Skill Distillation** (`裁决技能蒸馏入库`): `ephemeral_once` tasks and runtime-failing skills can NEVER persist into the Vault;
+  3. **Atomic Skill Consolidation** (`裁决技能合并生命周期`): Only verified `12/12` TCB merges inherit reuse counts & archive old fragments;
+  4. **Bounded Closed-Loop Retry** (`裁决闭环重试预算`): Hard `<= 3` retry cap (even if caller passes `999`) + immediate `ABORT_ESTOP_ACTIVE` abort on hardware E-stop.
+- **Fail-Closed Self-Tamper Protection (`H13`)**: Before every verdict, `GovernanceKernelBridge` checks SHA-256 + Ed25519 + 943-LOC TCB on `governance_kernel.infal` and `.ibc.json`. Any disk tampering raises `PermissionError("GOVERNANCE_KERNEL_TAMPERED")` immediately.
+
+---
+
+## Test Suite (`H01–H13`)
 
 ```bash
 python tests/test_infal_harness.py
@@ -143,6 +156,8 @@ python tests/test_infal_harness.py
 | `H09` | `PlanComposer` (`COMPOSE`) multi-step execution with **per-step dynamic re-sensing** (adapts when state changes *between* Step 1 and Step 2) and `0` Vault bloat |
 | `H10` | `SkillDistiller` scope enforcement (`ephemeral_once` auto-cleaned after verified run; runtime-crashing skills rolled back automatically) |
 | `H11` | `ExecutionGuardPipeline` pre-interlock zero-execution hard block + closed-loop post-verifier auto-retry recovery & persistent fault rejection |
+| `H12` | Self-hosted `governance_kernel.infal` (`PROVED` + Ed25519 + `12/12` TCB) enforcing hard `<= 3` retry cap even when caller passes `999`, plus `0`-retry E-stop abort |
+| `H13` | Red-team disk tamper attack on `governance_kernel.infal` itself → SHA-256 + Ed25519/TCB Fail-Closed `GOVERNANCE_KERNEL_TAMPERED` blocking all governance approvals |
 
 ---
 

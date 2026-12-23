@@ -146,8 +146,8 @@ def main() -> int:
             assert h.vault.stats()["total"] == 1
             print(f"[5] PlanComposer (COMPOSE): 2 steps done, Step 2 re-sensed west=95->delta=55, Vault still={h.vault.stats()['total']}")
 
-            # 5. ExecutionGuardPipeline: Pre-interlock block + closed-loop transient auto-retry
-            pipe = ExecutionGuardPipeline(max_retries=1)
+            # 5. ExecutionGuardPipeline: Pre-interlock block + closed-loop transient auto-retry (governed by `.infal` kernel!)
+            pipe = ExecutionGuardPipeline(max_retries=1, governance=h.governance)
             flaky = {"fail_once": True, "synced": False}
             pipe.add_pre_interlock(
                 "limit_check",
@@ -189,7 +189,8 @@ def main() -> int:
             except PermissionError:
                 denied = True
             assert denied
-            print("[7] ConstitutionGovernor: Separation of Powers enforced (human_confirmed=False -> PermissionError)")
+            gk_stats = h.governance.stats()
+            print(f"[7] ConstitutionGovernor + Self-Hosted .infal Governance Kernel: Separation of Powers enforced (TCB {gk_stats['tcb_invariants']}/12, verdicts={gk_stats['verdicts_issued']})")
             print("\n=== minimal_agent.py: ALL 7 CHECKS PASSED ===")
         return 0
     finally:

@@ -25,6 +25,7 @@ from .distillation import (
     strip_comments_and_strings,
     strip_spec_blocks,
 )
+from .governance import GovernanceKernelBridge, PACKAGED_KERNEL_PATH
 from .guards import (
     ExecutionGuardPipeline,
     InterlockResult,
@@ -41,6 +42,8 @@ __all__ = [
     "SkillVaultManager",
     "ConstitutionGovernor",
     "ConstitutionProposal",
+    "GovernanceKernelBridge",
+    "PACKAGED_KERNEL_PATH",
     "SkillScope",
     "SkillDistiller",
     "ROBOTICS_ANTI_HARDCODING_PRESET",

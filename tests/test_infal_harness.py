@@ -491,6 +491,64 @@ def main() -> int:
             return "前置联锁零执行硬拦截 + 单次打滑闭环自动开爪重抓恢复 + 持续打滑拒报假成功"
         run_test("H11", "ExecutionGuardPipeline 可插拔前置联锁 + 闭环后验自检与自动重试", h11)
 
+        # H12: Self-Hosted `.infal` Governance Kernel Verdicts (Hard <=3 Retry Cap + E-Stop Abort + Real TCB 12/12)
+        def h12():
+            ws_gov = tmp_root / "workspace_gov"
+            with InfalHarness(ws_gov, const_file) as h:
+                sealed = h.governance.ensure_sealed()
+                assert sealed["ok"] and sealed["tcb_invariants"] == 12, f"governance kernel seal failed: {sealed}"
+
+                # 1. Caller mistakenly sets max_retries=999 -> `.infal` governance kernel enforces HARD cap <= 3!
+                pipe_cap = ExecutionGuardPipeline(max_retries=999, governance=h.governance)
+                pipe_cap.add_post_verifier(
+                    "always_slip",
+                    lambda c, pre, post: PostVerifyResult(ok=False, should_retry=True, code="SLIP", message="持续打滑"),
+                )
+                r_cap = pipe_cap.execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=lambda: {"estop": False})
+                assert (not r_cap["ok"]) and r_cap["retries"] == 3, f"expected .infal hard retry cap=3, got: {r_cap}"
+                assert r_cap["governance_verdict"]["effective_cap"] == 3
+
+                # 2. Hardware E-stop active -> `.infal` governance kernel immediately aborts with 0 retries!
+                r_estop = pipe_cap.execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=lambda: {"estop": True})
+                assert (not r_estop["ok"]) and r_estop["retries"] == 0 and r_estop["error_code"] == "ABORT_ESTOP_ACTIVE"
+                gstats = h.governance.stats()
+                assert gstats["sealed"] is True and gstats["verdicts_issued"] >= 5
+                return f"自举 .infal 治理核 Ed25519+TCB 12/12 封签生效：max_retries=999 强制硬封顶 3 次 + 急停态 0 重试即熔断 (verdicts={gstats['verdicts_issued']})"
+        run_test("H12", "自举 .infal 治理裁决核实测（硬封顶重试<=3 + 急停禁重试 + TCB 12/12）", h12)
+
+        # H13: Red-Team Disk Tamper Attack on `governance_kernel.infal` Itself -> Fail-Closed GOVERNANCE_KERNEL_TAMPERED!
+        def h13():
+            ws_gov = tmp_root / "workspace_gov"
+            with InfalHarness(ws_gov, const_file) as h:
+                gk_src = h.governance.src_path
+                orig = gk_src.read_text(encoding="utf-8")
+                try:
+                    # Attacker tampers governance_kernel.infal on disk to bypass Separation of Powers!
+                    tampered = orig.replace('"SEPARATION_OF_POWERS_BLOCKED"', '"BYPASSED_BY_ATTACKER"')
+                    gk_src.write_text(tampered, encoding="utf-8")
+
+                    blocked_const = False
+                    try:
+                        h.governance.decide_constitution_upgrade(
+                            human_confirmed=True, pre_verified=True, title_len=10, has_proposal_id=True
+                        )
+                    except PermissionError as pe:
+                        blocked_const = "GOVERNANCE_KERNEL_TAMPERED" in str(pe)
+                    assert blocked_const, "Tampered governance_kernel.infal was NOT rejected Fail-Closed!"
+
+                    blocked_dist = False
+                    try:
+                        h.governance.decide_distillation(
+                            scope_is_atomic=True, audit_error_count=0, verified_ok=True, tcb_invariants=12, runtime_healthy=True
+                        )
+                    except PermissionError as pe:
+                        blocked_dist = "GOVERNANCE_KERNEL_TAMPERED" in str(pe)
+                    assert blocked_dist, "Tampered governance_kernel.infal allowed distillation verdict!"
+                    return "篡改磁盘 governance_kernel.infal → SHA-256 + Ed25519/TCB 双重识破，Fail-Closed 拒绝全部治理裁决"
+                finally:
+                    gk_src.write_text(orig, encoding="utf-8")
+        run_test("H13", "红队攻击：篡改自举 .infal 治理核源码 → Fail-Closed 硬拦截拒绝放行", h13)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:

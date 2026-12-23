@@ -25,3 +25,6 @@ Repository = "https://github.com/unfalltable/infal-harness"
 
 [tool.setuptools.packages.find]
 include = ["infal_harness*"]
+
+[tool.setuptools.package-data]
+infal_harness = ["policies/*.infal"]
