@@ -1,0 +1,59 @@
+"""
+Infal Harness (`infal-harness`) — Zero-Dependency Upper-Layer Cognitive, Memory,
+Skill Distillation, Multi-Step Atomic Composition, Closed-Loop Guard, and
+Constitutional Governance SDK for Infal Verifiable Agents & Robots.
+"""
+
+from .composer import PlanComposer, PlanStep
+from .core import (
+    ConstitutionGovernor,
+    ConstitutionProposal,
+    InfalHarness,
+    InfalKernelBridge,
+    MemoryStore,
+    SkillVaultManager,
+    cosine_similarity,
+    sha256_bytes,
+    sha256_file,
+    tokenize_multilingual,
+)
+from .distillation import (
+    ROBOTICS_ANTI_HARDCODING_PRESET,
+    SkillDistiller,
+    SkillScope,
+    audit_no_hardcoded_literals,
+    strip_comments_and_strings,
+    strip_spec_blocks,
+)
+from .guards import (
+    ExecutionGuardPipeline,
+    InterlockResult,
+    PostVerifyResult,
+)
+
+__version__ = "0.1.0"
+
+__all__ = [
+    "__version__",
+    "InfalHarness",
+    "InfalKernelBridge",
+    "MemoryStore",
+    "SkillVaultManager",
+    "ConstitutionGovernor",
+    "ConstitutionProposal",
+    "SkillScope",
+    "SkillDistiller",
+    "ROBOTICS_ANTI_HARDCODING_PRESET",
+    "audit_no_hardcoded_literals",
+    "strip_comments_and_strings",
+    "strip_spec_blocks",
+    "PlanStep",
+    "PlanComposer",
+    "ExecutionGuardPipeline",
+    "InterlockResult",
+    "PostVerifyResult",
+    "tokenize_multilingual",
+    "sha256_bytes",
+    "sha256_file",
+    "cosine_similarity",
+]
