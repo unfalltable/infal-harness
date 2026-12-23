@@ -8,8 +8,10 @@ for standalone `infal-harness`.
 from __future__ import annotations
 
 import shutil
+import sqlite3
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +20,7 @@ sys.path.insert(0, str(ROOT))
 
 from infal_harness import (  # noqa: E402
     ExecutionGuardPipeline,
+    GENERAL_AGENT_ANTI_HARDCODING_PRESET,
     InfalHarness,
     InterlockResult,
     PlanStep,
@@ -548,6 +551,161 @@ def main() -> int:
                 finally:
                     gk_src.write_text(orig, encoding="utf-8")
         run_test("H13", "红队攻击：篡改自举 .infal 治理核源码 → Fail-Closed 硬拦截拒绝放行", h13)
+
+        # H14: Multi-Threaded Concurrency Stress Test (Memory + Top-K Recall + Governance Verdicts)
+        def h14():
+            ws_conc = tmp_root / "workspace_conc"
+            with InfalHarness(ws_conc, const_file, max_working_turns=8) as h:
+                h.governance.ensure_sealed()
+                for i in range(120):
+                    h.vault.index_metadata_only(
+                        skill_id=f"skill_c_{i:03d}",
+                        title=f"并发测试技能_{i}",
+                        description=f"验证多线程并发召回与记忆写入任务_{i}",
+                        tags=["并发", "测试", f"g{i % 6}"],
+                    )
+                h.vault.commit_bulk()
+
+                errors = []
+
+                def worker_mem(tid: int) -> None:
+                    try:
+                        for j in range(25):
+                            h.memory.set_world_state({"worker": tid, "step": j})
+                            h.memory.append_turn(f"线程{tid}指令{j}", f"skill_c_{j%10:03d}", ok=True)
+                            h.memory.set_fact("user_preferences", f"pref_{tid}_{j%5}", {"v": j})
+                            h.memory.record_episode(f"事件{tid}_{j}", "skill_c_000", ok=True)
+                    except Exception as exc:
+                        errors.append(f"mem-{tid}: {exc!r}")
+
+                def worker_recall(tid: int) -> None:
+                    try:
+                        for j in range(30):
+                            cands, _ = h.vault.retrieve_top_k(f"并发测试技能_{j}", k=5)
+                            assert len(cands) >= 1
+                    except Exception as exc:
+                        errors.append(f"recall-{tid}: {exc!r}")
+
+                def worker_gov(tid: int) -> None:
+                    try:
+                        for j in range(4):
+                            v = h.governance.decide_retry(retries_done=j, declared_max_retries=3, recoverable=True, estop_active=False)
+                            assert "retry" in v and "audit_hash" in v
+                    except Exception as exc:
+                        errors.append(f"gov-{tid}: {exc!r}")
+
+                threads = [
+                    threading.Thread(target=worker_mem, args=(0,)),
+                    threading.Thread(target=worker_mem, args=(1,)),
+                    threading.Thread(target=worker_mem, args=(2,)),
+                    threading.Thread(target=worker_recall, args=(0,)),
+                    threading.Thread(target=worker_recall, args=(1,)),
+                    threading.Thread(target=worker_recall, args=(2,)),
+                    threading.Thread(target=worker_gov, args=(0,)),
+                    threading.Thread(target=worker_gov, args=(1,)),
+                ]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=30.0)
+                    assert not th.is_alive(), "concurrency worker thread deadlocked!"
+                assert not errors, f"Concurrency errors occurred: {errors}"
+                mstats = h.memory.stats()
+                chain = h.governance.verify_audit_chain()
+                assert mstats["working_turns"] == 8 and mstats["cold_episodes"] == 75
+                assert chain["ok"] is True and chain["total"] == 8
+                return f"8 线程高并发压测 0 锁冲突：episodes=75, working_turns=8(有界), 治理审计链 8/8 完好"
+        run_test("H14", "8 线程高并发压测（SQLite RLock 记忆 + 召回 + 治理核零冲突）", h14)
+
+        # H15: Persistent Hash-Chained Governance Audit Log + Tamper Detection Across Restart
+        def h15():
+            ws_gov = tmp_root / "workspace_gov"
+            with InfalHarness(ws_gov, const_file) as h:
+                chain_ok = h.governance.verify_audit_chain()
+                assert chain_ok["ok"] is True and chain_ok["total"] >= 5, f"expected valid persisted audit chain: {chain_ok}"
+                logs = h.governance.get_audit_log(limit=10)
+                assert len(logs) >= 5 and all(len(x["entry_hash"]) == 64 for x in logs)
+                target_seq = logs[-1]["seq"]
+
+                # Attacker directly mutates SQLite audit row to falsify a past governance verdict!
+                conn = sqlite3.connect(str(h.db_path))
+                try:
+                    conn.execute(
+                        "UPDATE governance_audit_log SET verdict_json = '{\"allow\":true,\"forged\":true}' WHERE seq = ?",
+                        (target_seq,),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                chain_bad = h.governance.verify_audit_chain()
+                assert chain_bad["ok"] is False and chain_bad["broken_seq"] == target_seq, f"tamper NOT detected: {chain_bad}"
+                assert chain_bad["reason"] == "ENTRY_HASH_TAMPERED"
+                return f"跨重启哈希链审计校验通过 ({chain_ok['total']} 条)；直接篡改 SQLite 第 #{target_seq} 条记录立刻检出 ENTRY_HASH_TAMPERED"
+        run_test("H15", "治理核哈希链持久化审计日志 + SQLite 篡改检测", h15)
+
+        # H16: Cached Inverted-Index BM25 Speedup at 1,000+ Skills + Automatic Mutation Invalidation
+        def h16():
+            ws_fast = tmp_root / "workspace_fast_idx"
+            with InfalHarness(ws_fast, const_file) as h:
+                for i in range(1000):
+                    domain = ["仓储分拣", "电路焊接", "农药喷洒", "报表导出", "邮件归档", "视觉质检", "巡逻充电", "螺丝拧紧", "贴标打包", "温控调节"][i % 10]
+                    h.vault.index_metadata_only(
+                        skill_id=f"skill_idx_{i:04d}",
+                        title=f"工位{i}_{domain}技能",
+                        description=f"通用参数化 {domain} 操作工序 #{i}",
+                        tags=[domain, f"s{i}"],
+                    )
+                h.vault.commit_bulk()
+
+                # Cold build once, then measure 10 warm inverted-index recalls
+                _, cold_ms = h.vault.retrieve_top_k("视觉质检工位", k=6)
+                warm_times = []
+                for _ in range(10):
+                    cands, w_ms = h.vault.retrieve_top_k("视觉质检工位", k=6)
+                    assert len(cands) == 6
+                    warm_times.append(w_ms)
+                avg_warm = round(sum(warm_times) / len(warm_times), 2)
+                assert avg_warm < 10.0, f"Warm inverted-index recall too slow: {avg_warm}ms (cold={cold_ms}ms)"
+
+                # Mutate vault with a brand-new unique skill -> cache MUST auto-invalidate immediately!
+                h.vault.index_metadata_only(
+                    skill_id="skill_quantum_telemetry_unique",
+                    title="量子低温恒温器校准协议",
+                    description="专用于实验室稀释制冷机低温传感器校准",
+                    tags=["量子", "恒温器", "稀释制冷机"],
+                )
+                h.vault.commit_bulk()
+                cands_new, new_ms = h.vault.retrieve_top_k("稀释制冷机低温校准", k=3)
+                assert cands_new and cands_new[0]["skill_id"] == "skill_quantum_telemetry_unique", f"stale cache missed new skill: {cands_new}"
+                return f"1,001 技能倒排索引热召回均值={avg_warm}ms (冷建={cold_ms}ms)；新技能写入即刻自动失效缓存并排第 1"
+        run_test("H16", "1,000+ 技能倒排缓存索引极速召回 (<10ms) + 写入自动失效", h16)
+
+        # H17: General-Purpose (Non-Robotics) Anti-Hardcoding Preset Verification
+        def h17():
+            bad_ops_skill = """程序：硬编码订单退款技能
+底线：禁止整数溢出
+定义方法 执行退款，纯函数，接收（金额 为 整数），返回 整数
+  设 订单号 为 "ORD-998877"
+  返回 金额
+设 参数们 为 proc.args()
+"""
+            good_ops_skill = """程序：通用参数化退款技能
+底线：禁止整数溢出
+定义方法 执行退款，纯函数，接收（订单号 为 文本，金额 为 整数），返回 整数
+  可变 备注(文本) 为 ""
+  返回 金额
+测试 校验单测字面量放行
+  设 订单号 为 "ORD-TEST-01"
+  断言 执行退款(订单号, 100) 等于 100，说明 "单测块字面量应放行"
+设 参数们 为 proc.args()
+"""
+            e_bad = audit_no_hardcoded_literals(bad_ops_skill, preset=GENERAL_AGENT_ANTI_HARDCODING_PRESET)
+            e_good = audit_no_hardcoded_literals(good_ops_skill, preset=GENERAL_AGENT_ANTI_HARDCODING_PRESET)
+            assert any("CONSTITUTION_HARDCODED_OBJECT_COORDS" in e for e in e_bad), f"general preset missed hardcoded order_id: {e_bad}"
+            assert len(e_good) == 0, f"general preset false positive on clean skill: {e_good}"
+            return "通用非机器人预设精准拦截硬编码 `订单号=\"ORD-998877\"`，放行纯参数化与单测字面量"
+        run_test("H17", "通用非机器人反硬编码审计预设校验（业务实体 ID 防写死）", h17)
 
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0

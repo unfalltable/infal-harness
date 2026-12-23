@@ -127,6 +127,21 @@ ROBOTICS_ANTI_HARDCODING_PRESET: Dict[str, Any] = {
     "forbid_numeric_coord_lists": True,
 }
 
+# General-purpose (non-robotics) agent preset: requires `proc.args()` and blocks hardcoded entity/account/order/URL targets
+GENERAL_AGENT_ANTI_HARDCODING_PRESET: Dict[str, Any] = {
+    "trigger_regex": r"定义方法\s+\S+",
+    "require_proc_args": True,
+    "call_literal_regexes": [],
+    "var_literal_regexes": [
+        (
+            r"(?m)^\s*(?:设|可变)\s+(\S*(?:(?:订单|账户|客户|用户|目标|任务|文档|工单|资产)\d*(?:号|ID|Id|id|编号)|(?:order|account|customer|user|target|ticket|doc|task)\d*_?id))(?:\([^)]+\))?\s+为\s+(-?\d+|\"[^\"]+\")\s*$",
+            "严禁在通用可复用技能中硬编码具体实体编号常量 `{0} = {1}`！"
+            "请通过 `proc.args()` 动态传参，一次性特定任务请标记为 `ephemeral_once`！",
+        ),
+    ],
+    "forbid_numeric_coord_lists": False,
+}
+
 
 def audit_no_hardcoded_literals(
     source: str,
@@ -154,8 +169,9 @@ def audit_no_hardcoded_literals(
     if forbid_numeric_coord_lists is not None:
         cfg["forbid_numeric_coord_lists"] = forbid_numeric_coord_lists
 
-    _, code_only = strip_comments_and_strings(source)
+    no_comments, code_only = strip_comments_and_strings(source)
     exec_only = strip_spec_blocks(code_only)
+    exec_with_strings = strip_spec_blocks(no_comments)
 
     trig = cfg.get("trigger_regex", "")
     if trig and not re.search(trig, exec_only):
@@ -173,7 +189,8 @@ def audit_no_hardcoded_literals(
             errs.append("CONSTITUTION_HARDCODED_OBJECT_COORDS: " + msg_tpl.format(*m.groups()))
 
     for pat, msg_tpl in cfg.get("var_literal_regexes", []):
-        m = re.search(pat, exec_only)
+        target_src = exec_with_strings if '\\"' in pat or '"' in pat else exec_only
+        m = re.search(pat, target_src)
         if m:
             errs.append("CONSTITUTION_HARDCODED_OBJECT_COORDS: " + msg_tpl.format(*m.groups()))
 

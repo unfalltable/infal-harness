@@ -18,6 +18,7 @@ from .core import (
     tokenize_multilingual,
 )
 from .distillation import (
+    GENERAL_AGENT_ANTI_HARDCODING_PRESET,
     ROBOTICS_ANTI_HARDCODING_PRESET,
     SkillDistiller,
     SkillScope,
@@ -47,6 +48,7 @@ __all__ = [
     "SkillScope",
     "SkillDistiller",
     "ROBOTICS_ANTI_HARDCODING_PRESET",
+    "GENERAL_AGENT_ANTI_HARDCODING_PRESET",
     "audit_no_hardcoded_literals",
     "strip_comments_and_strings",
     "strip_spec_blocks",

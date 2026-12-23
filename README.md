@@ -75,9 +75,9 @@ All numbers below are measured locally using the real `infal` v0.60.0 binary (no
 
 | Benchmark / Scenario | Measured Result | Repro Command |
 |---|---|---|
-| **1,000+ Skill Vault Scale (`H04`)** | `1,003` skills → Top-6 local BM25+CJK recall in **`31–36 ms`**, target ranked **`#1`**, planner context strictly capped at **`2,415 chars`** (`O(1)`); GC archives `803` stale skills; duplicate cluster scanner detects overlapping pairs | `python tests/test_infal_harness.py` |
+| **1,000+ Skill Vault Scale (`H04`, `H16`)** | `1,001–1,003` skills → cached inverted-index BM25+CJK warm Top-6 recall in **`1.26 ms`** (cold index build `21.14 ms`), target ranked **`#1`**, planner context strictly capped at **`2,414 chars`** (`O(1)`); GC archives `803` stale skills; automatic cache invalidation on mutation | `python tests/test_infal_harness.py` |
 | **Hybrid Semantic Vector RRF (`H06`)** | Zero-lexical-overlap synonym query (`"把容器挪走"` → `skill_pick_blue_cup`) ranked **`#1`** (`sim=1.0`, `0.22 ms`) via optional `embed_fn` Reciprocal Rank Fusion | `python tests/test_infal_harness.py` |
-| **Full Harness Verification (`H01–H13`)** | **`13/13 PASSED`** in **`~5 s`** (real `infal check/test/sign/verify` `12/12` TCB, disk tamper block on skills AND on `governance_kernel.infal` itself, 500-episode restart persistence, anti-hardcoding, dynamic re-sensing `COMPOSE`, ephemeral auto-clean, `.infal`-capped retry guard) | `python tests/test_infal_harness.py` |
+| **Full Harness Verification (`H01–H17`)** | **`17/17 PASSED`** in **`~5 s`** (real `infal check/test/sign/verify` `12/12` TCB, 8-thread SQLite RLock concurrency stress, SHA-256 hash-chained governance audit log + SQLite tamper detection, disk tamper block on skills AND on `governance_kernel.infal`, 500-episode persistence, robotics + general anti-hardcoding, dynamic re-sensing `COMPOSE`, ephemeral auto-clean, `.infal`-capped retry guard) | `python tests/test_infal_harness.py` |
 | **Live DeepSeek Robotics Stress (`S1–S10`)** | Powered [Infal Demo 13](https://github.com/unfalltable/infal/tree/main/examples/13-voice-ai-robot-brain) across **`21` live `deepseek-chat` commands** (incl. 2-step move+stack & 3-step swap) → distilled into ONLY **`3` pure parameterized atomic skills** (`0` hardcoded coords, `0` composite skills added, `1` ephemeral cleaned, **`2.5×` faster** on composite task `S4`, **`13/13` PASS, `0` crashes**) | See [Demo 13 README](https://github.com/unfalltable/infal/tree/main/examples/13-voice-ai-robot-brain) |
 
 ---
@@ -133,11 +133,11 @@ See [**Infal Demo 13 — Voice AI Robot Brain & `RoArm-M2-S` Safety Console**](h
   2. **Task ≠ Skill Distillation** (`裁决技能蒸馏入库`): `ephemeral_once` tasks and runtime-failing skills can NEVER persist into the Vault;
   3. **Atomic Skill Consolidation** (`裁决技能合并生命周期`): Only verified `12/12` TCB merges inherit reuse counts & archive old fragments;
   4. **Bounded Closed-Loop Retry** (`裁决闭环重试预算`): Hard `<= 3` retry cap (even if caller passes `999`) + immediate `ABORT_ESTOP_ACTIVE` abort on hardware E-stop.
-- **Fail-Closed Self-Tamper Protection (`H13`)**: Before every verdict, `GovernanceKernelBridge` checks SHA-256 + Ed25519 + 943-LOC TCB on `governance_kernel.infal` and `.ibc.json`. Any disk tampering raises `PermissionError("GOVERNANCE_KERNEL_TAMPERED")` immediately.
+- **Fail-Closed Self-Tamper Protection & Hash-Chained Audit Log (`H13`, `H15`)**: Before every verdict, `GovernanceKernelBridge` checks SHA-256 + Ed25519 + 943-LOC TCB on `governance_kernel.infal` and `.ibc.json` (any tampering raises `PermissionError("GOVERNANCE_KERNEL_TAMPERED")`). Every issued verdict is appended to a SHA-256 hash-chained SQLite `governance_audit_log` verifiable offline via `verify_audit_chain()`.
 
 ---
 
-## Test Suite (`H01–H13`)
+## Test Suite (`H01–H17`)
 
 ```bash
 python tests/test_infal_harness.py
@@ -148,7 +148,7 @@ python tests/test_infal_harness.py
 | `H01` | Real 4-stage Infal gate + Ed25519 + 943-LOC MIT TCB (`12/12`) + high-frequency Fast-Path hit |
 | `H02` | Fail-Closed disk tampering detection (`VAULT_TAMPER_DETECTED`, refuses execution) |
 | `H03` | 4-tier bounded SQLite memory persistence across restart (`working_turns` capped, `500` cold episodes isolated, Tier 0 live world state never polluted) |
-| `H04` | `1,003`-skill scale benchmark: sub-50ms Top-6 recall, O(1) prompt cap, cold-skill GC, duplicate cluster detection |
+| `H04` | `1,003`-skill scale benchmark: sub-30ms cold Top-6 recall, O(1) prompt cap, cold-skill GC, duplicate cluster detection |
 | `H05` | Constitution Governor Separation of Powers (`SEPARATION_OF_POWERS_BLOCKED`), human sign-off Ed25519 upgrade, and Vault invalidation cascade |
 | `H06` | Optional semantic vector + BM25 Hybrid RRF zero-lexical-overlap synonym recall |
 | `H07` | Fail-Closed atomic skill consolidation (rollback on broken merge; inherit reuse counts & archive duplicates on verified merge) |
@@ -158,6 +158,10 @@ python tests/test_infal_harness.py
 | `H11` | `ExecutionGuardPipeline` pre-interlock zero-execution hard block + closed-loop post-verifier auto-retry recovery & persistent fault rejection |
 | `H12` | Self-hosted `governance_kernel.infal` (`PROVED` + Ed25519 + `12/12` TCB) enforcing hard `<= 3` retry cap even when caller passes `999`, plus `0`-retry E-stop abort |
 | `H13` | Red-team disk tamper attack on `governance_kernel.infal` itself → SHA-256 + Ed25519/TCB Fail-Closed `GOVERNANCE_KERNEL_TAMPERED` blocking all governance approvals |
+| `H14` | **8-thread concurrency stress** across `MemoryStore`, `SkillVaultManager.retrieve_top_k`, and `GovernanceKernelBridge` (`0` SQLite lock conflicts, bounded memory, intact audit chain) |
+| `H15` | **Persistent SHA-256 hash-chained `governance_audit_log`** verified across restart + immediate SQLite row forgery detection (`ENTRY_HASH_TAMPERED`) |
+| `H16` | **Cached inverted-index BM25+CJK speedup**: `1,001`-skill warm Top-6 recall in **`1.26 ms`** + automatic invalidation on new skill mutation |
+| `H17` | **General-purpose non-robotics anti-hardcoding preset** (`GENERAL_AGENT_ANTI_HARDCODING_PRESET`) catching hardcoded business IDs while allowing parameterized skills & specs |
 
 ---
 

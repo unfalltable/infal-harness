@@ -34,7 +34,7 @@ jobs:
         run: |
           python -m pip install --no-deps --no-build-isolation -e . || true
 
-      - name: Run full harness verification suite (H01-H13)
+      - name: Run full harness verification suite (H01-H17)
         run: |
           python tests/test_infal_harness.py
 
