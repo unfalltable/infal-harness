@@ -1,114 +1,163 @@
 # infal-harness
 
-**Zero-dependency upper-layer cognitive, memory, skill distillation, multi-step atomic composition, closed-loop guard, and constitutional governance SDK** built on top of the [Infal](https://github.com/unfalltable/infal-public) verifiable programming language and its 943-LOC MIT TCB runtime kernel.
+[![CI](https://github.com/unfalltable/infal-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/unfalltable/infal-harness/actions/workflows/ci.yml)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
+[![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero%20(stdlib%20%2B%20SQLite)-brightgreen.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> **中文简介**：`infal-harness` 是构建在 Infal 可验证语言内核之上的**零第三方依赖上层 Agent / 机器人治理底座**（纯 Python 3 标准库 + SQLite WAL），解决机器人和长期运行智能体在数月持续运行中的四大核心工程难题：
-> 1. **长期记忆不膨胀**：四层有界 SQLite 记忆（实时感知 Truth / 滑动工作窗口 / Upsert 语义事实 / 冷归档日志），Prompt 严格保持 `O(1)`。
-> 2. **任务 ≠ 技能（技能蒸馏 + 反硬编码 + 原子组合）**：复合多步任务由 `PlanComposer`（`COMPOSE`）拆解为原子步骤并支持步间动态重感知；仅通用、纯参数化的原子能力通过 `SkillDistiller` 沉淀入库，一次性任务经 4 道 Infal 安全门禁执行后自动清理；`audit_no_hardcoded_literals` 在静态审计期硬拦截硬编码目标坐标/实体常量。
-> 3. **闭环安全联锁框架**：`ExecutionGuardPipeline` 提供可插拔执行前联锁（`pre_interlocks`）与执行后闭环自检/自动重试（`post_verifiers` + `before_retry`），拒绝开环假成功。
-> 4. **L1 / L2 / L3 宪法治理与权责分离**：`ConstitutionGovernor` 在代码层面强制禁止执行大脑自改宪法（必须 `human_confirmed=True` 人类签字 + 真实 `infal check/test` + Ed25519 + 943 行 MIT TCB 验签），升级后自动级联标废不合规旧技能。
+**Zero-dependency upper-layer cognitive, memory, skill distillation, multi-step atomic composition, closed-loop guard, and constitutional governance SDK** for long-running [Infal](https://github.com/unfalltable/infal) agents and robots.
+
+> **中文定位**：面向长期运行 AI 智能体与机器人的**零第三方依赖上层治理底座**（纯 Python 3 标准库 + SQLite WAL），解决系统跑满 60 天后必然爆发的四大真实工程难题：**记忆膨胀、任务乱建硬编码技能、复用漂移篡改、安全护栏失守**。
+
+---
+
+## Why `infal-harness` Exists: Day 1 Demo vs. Day 60 Operation
+
+| Failure Mode | Day 1 (5-turn demo) | Day 60 (300+ skills, 5,000+ turns) | How `infal-harness` Solves It |
+|---|---|---|---|
+| **Context bloat** | Full history fits in prompt | Prompt blows up, latency & cost spike, stale turns override live sensors | **4-Tier Bounded SQLite Memory (`MemoryStore`)**: Tier 0 live truth isolated from history; Tier 1 sliding window; Tier 2 upsert facts; Tier 3 cold archive never dumped raw |
+| **Skill bloat & hardcoding** | 2–3 tidy scripts | Every composite request mints a bespoke hardcoded script (`pick_bottle_left_and_stack_cube`) | **Task ≠ Skill (`PlanComposer` + `SkillDistiller` + `audit_no_hardcoded_literals`)**: multi-step tasks run via `COMPOSE` with per-step re-sensing; one-off runs auto-clean (`ephemeral_once`); Gate 1 rejects hardcoded literals |
+| **Silent drift & tampering** | Everything runs fresh | Cached scripts edited on disk or violating upgraded safety rules silently execute | **Fail-Closed Signed Vault (`SkillVaultManager`)**: SHA-256 + Ed25519 + 943-LOC MIT TCB (`12/12` invariants) checked on every reuse; constitution upgrades cascade-invalidate violators |
+| **Open-loop false success & self-modifying AI** | Happy path looks fine | Gripper slips or downstream API fails silently; execution LLM tries to loosen its own rules | **Closed-Loop Guards (`ExecutionGuardPipeline`) + `ConstitutionGovernor`**: pluggable `pre_interlocks` / `post_verifiers` + bounded auto-retry; Separation of Powers blocks rule edits unless `human_confirmed=True` |
 
 ---
 
 ## Architecture / 三层架构分离
 
+```mermaid
+flowchart TB
+    subgraph Adapter["Domain Adapter Layer (Robotics / ERP / PLC / Workflow Agent)"]
+        A1["Domain .infal Constitution (e.g. 3D Fence, Ledger Rules)"]
+        A2["Domain Pre-Interlocks & Closed-Loop Verifiers"]
+    end
+
+    subgraph Harness["infal-harness (Zero-Dep Python Stdlib + SQLite WAL)"]
+        M["MemoryStore (4-Tier Bounded O(1) Memory)"]
+        V["SkillVaultManager (BM25+CJK / Vector RRF Top-K, GC, Atomic Merge)"]
+        D["SkillDistiller & Anti-Hardcoding Auditor (atomic_reusable vs ephemeral_once)"]
+        C["PlanComposer (COMPOSE Multi-Step Orchestrator + Live Re-Sensing)"]
+        G["ExecutionGuardPipeline (pre_interlocks -> run -> post_verifiers + retry)"]
+        K["ConstitutionGovernor (L1/L2/L3 Separation of Powers + Invalidation Cascade)"]
+    end
+
+    subgraph Kernel["Infal Verifiable Kernel (infal CLI / FastVM / 943-LOC MIT TCB)"]
+        I1["infal check (Static Types, Effects, Taint Non-Interference, Symbolic Safety)"]
+        I2["infal test (Unit, Property & Contract Verification)"]
+        I3["infal sign / verify (Ed25519 + 12-Invariant MIT TCB Audit)"]
+    end
+
+    Adapter --> Harness
+    Harness --> Kernel
 ```
-┌──────────────────────────────────────────────────────────────────────────┐
-│ Domain Adapter (e.g., RoArm-M2-S Robotics, ERP Agent, Factory PLC)      │
-│  • Domain constitution (.infal) + physical/business interlock rules      │
-├──────────────────────────────────────────────────────────────────────────┤
-│ infal-harness (This Repository — Pure Python 3 Stdlib + SQLite WAL)      │
-│  • MemoryStore            : 4-tier bounded O(1) memory                   │
-│  • SkillVaultManager      : BM25+CJK / Vector RRF Top-K recall, GC,      │
-│                             atomic consolidation, Fail-Closed tamper check │
-│  • SkillDistiller         : atomic_reusable vs ephemeral_once +          │
-│                             audit_no_hardcoded_literals static gate      │
-│  • PlanComposer           : COMPOSE multi-step atomic orchestrator w/    │
-│                             per-step live world-state arg resolution     │
-│  • ExecutionGuardPipeline : pre_interlocks -> run -> post_verifiers     │
-│  • ConstitutionGovernor   : L1/L2/L3 Separation of Powers + invalidation │
-├──────────────────────────────────────────────────────────────────────────┤
-│ Infal Kernel (`infal` CLI / FastVM / 943-LOC MIT TCB)                    │
-│  • Static type/effect/taint proofs, contract checks, capability budgets, │
-│    failsafe E-stop blocks, Ed25519 signing, 12-invariant TCB audit       │
-└──────────────────────────────────────────────────────────────────────────┘
+
+### Task ≠ Skill Flow (`COMPOSE` + Distillation + Closed-Loop Guard)
+
+```mermaid
+flowchart LR
+    U["User Goal / Trigger"] --> P["Planner (O(1) Top-K Context)"]
+    P -- "Composite / Multi-Step" --> COMP["PlanComposer (COMPOSE)"]
+    COMP -- "Re-sense Tier 0 Live State per step" --> STEP["Atomic Step (REUSE or SYNTHESIZE)"]
+    P -- "Single Atomic Step" --> STEP
+    STEP -- "Cache HIT" --> VER["Fail-Closed SHA-256 + Ed25519 + 12/12 TCB"]
+    STEP -- "Cache MISS" --> DIST["SkillDistiller (Gate 1 Anti-Hardcoding + check + test + sign)"]
+    DIST -- "atomic_reusable" --> VAULT["Persist to Signed Skill Vault"]
+    DIST -- "ephemeral_once" --> EPH["Execute Verified -> Auto-Clean (0 Vault Bloat)"]
+    VER --> GUARD["ExecutionGuardPipeline (Pre-Interlocks -> Run -> Post-Verify & Retry)"]
+    VAULT --> GUARD
 ```
+
+---
+
+## Reproducible Verified Metrics / 可复现的实测数据
+
+All numbers below are measured locally using the real `infal` v0.60.0 binary (not mocked):
+
+| Benchmark / Scenario | Measured Result | Repro Command |
+|---|---|---|
+| **1,000+ Skill Vault Scale (`H04`)** | `1,003` skills → Top-6 local BM25+CJK recall in **`31–36 ms`**, target ranked **`#1`**, planner context strictly capped at **`2,415 chars`** (`O(1)`); GC archives `803` stale skills; duplicate cluster scanner detects overlapping pairs | `python tests/test_infal_harness.py` |
+| **Hybrid Semantic Vector RRF (`H06`)** | Zero-lexical-overlap synonym query (`"把容器挪走"` → `skill_pick_blue_cup`) ranked **`#1`** (`sim=1.0`, `0.22 ms`) via optional `embed_fn` Reciprocal Rank Fusion | `python tests/test_infal_harness.py` |
+| **Full Harness Verification (`H01–H11`)** | **`11/11 PASSED`** in **`~2.2 s`** (real `infal check/test/sign/verify` `12/12` TCB, disk tamper block, 500-episode restart persistence, anti-hardcoding, dynamic re-sensing `COMPOSE`, ephemeral auto-clean, guard retry) | `python tests/test_infal_harness.py` |
+| **Live DeepSeek Robotics Stress (`S1–S10`)** | Powered [Infal Demo 13](https://github.com/unfalltable/infal/tree/main/examples/13-voice-ai-robot-brain) across **`21` live `deepseek-chat` commands** (incl. 2-step move+stack & 3-step swap) → distilled into ONLY **`3` pure parameterized atomic skills** (`0` hardcoded coords, `0` composite skills added, `1` ephemeral cleaned, **`2.5×` faster** on composite task `S4`, **`13/13` PASS, `0` crashes**) | See [Demo 13 README](https://github.com/unfalltable/infal/tree/main/examples/13-voice-ai-robot-brain) |
+
+---
+
+## Objective Comparison / 客观横向对比
+
+| Dimension | `infal-harness` (+ Infal Kernel) | LangGraph / CrewAI / AutoGen | Ad-hoc Python Scripts |
+|---|---|---|---|
+| **Dependencies** | **Zero** (Python 3 stdlib + SQLite WAL + `infal` binary) | Heavy Python/Pydantic/LLM framework stacks | Light initially, grows ad-hoc |
+| **Long-run prompt scaling** | **O(1) bounded** (4-tier SQLite memory + local Top-K recall) | Requires manual memory pruning / external vector DB | Usually degrades linearly |
+| **Skill reuse safety & integrity** | **SHA-256 + Ed25519 + 943-LOC MIT TCB (`12/12` invariants)** before every run | Trust-on-run Python functions (no formal proof or TCB) | None |
+| **Task ≠ Skill & Anti-hardcoding** | **Built-in** (`PlanComposer`, `SkillDistiller`, `audit_no_hardcoded_literals`) | Prompt conventions only | Manual |
+| **Rule upgrade governance** | **Code-enforced Separation of Powers** (`human_confirmed=True` + invalidation cascade) | Application-level only | Manual |
+| **SaaS connectors & visual ecosystem** | **Minimal / early-stage** (bring your own LLM & domain adapter) | **Very mature** (hundreds of prebuilt SaaS integrations & studios) | N/A |
 
 ---
 
 ## Quick Start
 
+### 1. Install
+
 ```bash
+pip install git+https://github.com/unfalltable/infal-harness.git
+# Or from a local clone:
 pip install -e .
 ```
 
-Ensure the `infal` CLI binary is in `PATH` or set `INFAL_BIN=/path/to/infal`.
+Download the `infal` CLI binary from [Infal Releases](https://github.com/unfalltable/infal/releases) and ensure it is on `PATH` (or set `INFAL_BIN=/path/to/infal`).
 
-```python
-from infal_harness import (
-    InfalHarness,
-    PlanStep,
-    SkillScope,
-    InterlockResult,
-    PostVerifyResult,
-    audit_no_hardcoded_literals,
-)
+### 2. Run the 1-Minute Non-Robotics General Agent Showcase
 
-with InfalHarness(workspace_dir="./runtime", constitution_file="./constitution.infal") as h:
-    # 1. Distill a pure parameterized atomic skill (rejects hardcoded literals via Gate 1!)
-    res = h.distiller.verify_and_distill(
-        skill_id="skill_pick_and_place",
-        title="通用安全抓取搬运",
-        description="抓取任意 (物X,物Y,物Z) 并安全放置至 (放X,放Y,放Z)",
-        source_code=infal_source,
-        scope=SkillScope.ATOMIC_REUSABLE,
-        static_auditor=lambda src: audit_no_hardcoded_literals(src),
-        execute_now=False,
-    )
-
-    # 2. Build an O(1) bounded LLM planner context (Top-K skills even at 1,000+ skills)
-    pkg = h.build_planner_context("把桌上的水瓶放回原位", top_k_skills=6)
-
-    # 3. Compose a multi-step task WITHOUT bloating the Vault with composite skills
-    plan_res = h.composer.execute_plan(
-        goal_utterance="先移水瓶到左侧安全区，再把方块叠到杯子上",
-        steps=[
-            PlanStep(skill_id="skill_pick_and_place", symbol_refs={"pick": "bottle", "dst": "left"}),
-            PlanStep(skill_id="skill_pick_and_place", symbol_refs={"pick": "cube", "dst": "on_cup"}),
-        ],
-        world_state_provider=get_live_sensor_snapshot,
-        arg_resolver=resolve_live_coords_from_symbols,
-        step_executor=execute_one_atomic_step,
-    )
+```bash
+python examples/minimal_agent.py
 ```
+
+[examples/minimal_agent.py](examples/minimal_agent.py) runs all 6 pillars end-to-end on a general stateful workload (no robotics hardware required): bounded 4-tier memory, anti-hardcoding rejection, `atomic_reusable` vs `ephemeral_once` distillation, `COMPOSE` with mid-plan state re-sensing, `ExecutionGuardPipeline` pre-interlock & auto-retry recovery, and `ConstitutionGovernor` Separation of Powers.
+
+### 3. Robotics Showcase (Powered by `infal-harness`)
+
+See [**Infal Demo 13 — Voice AI Robot Brain & `RoArm-M2-S` Safety Console**](https://github.com/unfalltable/infal/tree/main/examples/13-voice-ai-robot-brain) (`38/38` offline regression + `13/13` live DeepSeek adversarial tests, `0` crashes):
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/unfalltable/infal/main/docs/assets/demo13-voice-ai-robot-zh.gif" alt="Infal Demo 13 Voice AI Robot Brain powered by infal-harness" width="95%">
+</p>
 
 ---
 
-## Running Verification Tests (`H01–H11`)
+## Test Suite (`H01–H11`)
 
 ```bash
 python tests/test_infal_harness.py
 ```
 
-Verified coverage:
-- **`H01`**: Real 4-stage Infal gate + Ed25519 + 943-LOC MIT TCB (12/12 invariants) + Fast-Path hit
-- **`H02`**: Fail-Closed disk tamper detection (`VAULT_TAMPER_DETECTED`)
-- **`H03`**: 4-tier bounded SQLite memory persistence across restart + Tier 0 live world-state isolation
-- **`H04`**: 1,000+ skill scale benchmark — sub-50ms Top-K recall, O(1) prompt cap (`<= 6,000` chars), GC archival, duplicate cluster detection
-- **`H05`**: Constitution Governor Separation of Powers (`SEPARATION_OF_POWERS_BLOCKED`), human sign-off Ed25519 upgrade, and Vault invalidation cascade
-- **`H06`**: Optional semantic vector + BM25 Hybrid RRF zero-lexical-overlap synonym recall
-- **`H07`**: Fail-closed atomic skill consolidation (rollback on broken merge; inherit reuse counts & archive duplicates on verified merge)
-- **`H08`**: Anti-hardcoding static auditor (`audit_no_hardcoded_literals`) — blocks hardcoded coords/vars/arrays in executable code while permitting `测试` / `性质` specs
-- **`H09`**: `PlanComposer` (`COMPOSE`) multi-step execution with **per-step dynamic re-sensing** (adapts cleanly when objects move *between* Step 1 and Step 2), fail-fast, and **0 composite skill Vault bloat**
-- **`H10`**: `SkillDistiller` scope enforcement (`ephemeral_once` executes safely through all 4 Infal gates then auto-cleans without polluting Vault; runtime-crashing skills rolled back automatically)
-- **`H11`**: `ExecutionGuardPipeline` pluggable pre-interlock hard blocking + closed-loop post-verifier auto-retry recovery & persistent fault rejection
+| Test | What It Proves |
+|---|---|
+| `H01` | Real 4-stage Infal gate + Ed25519 + 943-LOC MIT TCB (`12/12`) + high-frequency Fast-Path hit |
+| `H02` | Fail-Closed disk tampering detection (`VAULT_TAMPER_DETECTED`, refuses execution) |
+| `H03` | 4-tier bounded SQLite memory persistence across restart (`working_turns` capped, `500` cold episodes isolated, Tier 0 live world state never polluted) |
+| `H04` | `1,003`-skill scale benchmark: sub-50ms Top-6 recall, O(1) prompt cap, cold-skill GC, duplicate cluster detection |
+| `H05` | Constitution Governor Separation of Powers (`SEPARATION_OF_POWERS_BLOCKED`), human sign-off Ed25519 upgrade, and Vault invalidation cascade |
+| `H06` | Optional semantic vector + BM25 Hybrid RRF zero-lexical-overlap synonym recall |
+| `H07` | Fail-Closed atomic skill consolidation (rollback on broken merge; inherit reuse counts & archive duplicates on verified merge) |
+| `H08` | Anti-hardcoding static auditor (`audit_no_hardcoded_literals`) rejecting hardcoded vars/moves/arrays while allowing `测试` / `性质` specs |
+| `H09` | `PlanComposer` (`COMPOSE`) multi-step execution with **per-step dynamic re-sensing** (adapts when state changes *between* Step 1 and Step 2) and `0` Vault bloat |
+| `H10` | `SkillDistiller` scope enforcement (`ephemeral_once` auto-cleaned after verified run; runtime-crashing skills rolled back automatically) |
+| `H11` | `ExecutionGuardPipeline` pre-interlock zero-execution hard block + closed-loop post-verifier auto-retry recovery & persistent fault rejection |
 
 ---
 
-## Honest Scope & Boundaries
+## Honest Scope & Boundaries (What `infal-harness` Is NOT)
 
-- `infal-harness` is a **deterministic System 2 orchestration, memory, skill-lifecycle, and governance layer**. It does **not** replace low-level continuous visuomotor/force-control loops (`50–500 Hz` PID/MPC/VLA/RL policies for deformable cloth or liquid stabilization).
-- Domain-specific physical safety checks (e.g., 3D kinematics, red-zone geometry, torque E-stop protocols) belong in the domain's `.infal` constitution and adapter interlocks plugged into `ExecutionGuardPipeline`, keeping both the Infal language kernel and `infal-harness` domain-agnostic.
+- **`infal-harness` is a System 2 deterministic orchestration, memory, skill-lifecycle, and safety governance layer.**
+- **It does NOT replace `50–500 Hz` continuous visuomotor or force-control policies (PID / MPC / VLA / RL)** required for deformable objects (folding cloth, tying cables) or liquid stabilization. For dexterous/deformable tasks, the intended architecture is hybrid: wrap trained VLA/RL policies as bounded low-level atomic skills orchestrated and safety-enveloped by `infal-harness` + Infal's 943-LOC TCB.
+- **Physical hardware status**: Robotics validation to date has been performed on the protocol-accurate `RoArm-M2-S` HTTP simulator; physical metal-arm & RGB-D camera validation is the next hardware milestone.
+
+## Roadmap
+
+- [ ] Publish `infal-harness` to PyPI (`pip install infal-harness`)
+- [ ] Local lightweight Fast-Path intent router (zero-cloud-latency reuse for frequent atomic skills)
+- [ ] Symbolic `COMPOSE` object-ID live re-sensing adapter for physical `RoArm-M2-S` + camera pipeline
+- [ ] Optional ROS 2 action-server & VLA bounded-skill wrapper example
 
 ## License
 

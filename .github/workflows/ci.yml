@@ -1,0 +1,43 @@
+name: Infal Harness CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout infal-harness
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Download official Infal v0.60.0 Linux binary
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fSL "https://github.com/unfalltable/infal/releases/download/v0.60.0/infal-v0.60.0-linux-x86_64" -o "$HOME/.local/bin/infal"
+          chmod +x "$HOME/.local/bin/infal"
+          "$HOME/.local/bin/infal" --version
+          echo "INFAL_BIN=$HOME/.local/bin/infal" >> "$GITHUB_ENV"
+
+      - name: Install infal-harness (zero third-party deps)
+        run: |
+          python -m pip install --no-deps --no-build-isolation -e . || true
+
+      - name: Run full harness verification suite (H01-H11)
+        run: |
+          python tests/test_infal_harness.py
+
+      - name: Run general-purpose minimal agent example
+        run: |
+          python examples/minimal_agent.py
