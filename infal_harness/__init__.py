@@ -28,9 +28,11 @@ from .distillation import (
 )
 from .governance import GovernanceKernelBridge, PACKAGED_KERNEL_PATH
 from .guards import (
+    ExecutionCancelToken,
     ExecutionGuardPipeline,
     InterlockResult,
     PostVerifyResult,
+    is_world_estopped,
 )
 
 __version__ = "0.1.0"
@@ -54,9 +56,11 @@ __all__ = [
     "strip_spec_blocks",
     "PlanStep",
     "PlanComposer",
+    "ExecutionCancelToken",
     "ExecutionGuardPipeline",
     "InterlockResult",
     "PostVerifyResult",
+    "is_world_estopped",
     "tokenize_multilingual",
     "sha256_bytes",
     "sha256_file",

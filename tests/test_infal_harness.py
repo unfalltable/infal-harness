@@ -707,6 +707,62 @@ def main() -> int:
             return "通用非机器人预设精准拦截硬编码 `订单号=\"ORD-998877\"`，放行纯参数化与单测字面量"
         run_test("H17", "通用非机器人反硬编码审计预设校验（业务实体 ID 防写死）", h17)
 
+        # H18: Built-in Latched E-Stop Gate & Post-Execution Physical Crash/E-Stop Fail-Closed Audit
+        def h18():
+            from infal_harness import ExecutionGuardPipeline
+            pipe = ExecutionGuardPipeline(max_retries=1)
+            called = {"n": 0}
+            def runner(_ctx):
+                called["n"] += 1
+                return {"ok": True}
+            # 1) Pre-latched E-stop MUST abort with 0 runner calls
+            r_pre = pipe.execute_guarded({}, runner, world_snapshot_fn=lambda: {"arm": {"estop": True, "estop_mode": "HOLD_BRAKE", "torque_lock": True}})
+            assert r_pre["ok"] is False and r_pre["error_code"] == "ABORT_ESTOP_ACTIVE" and "ESTOP_LATCHED" in r_pre["error"] and called["n"] == 0, f"pre estop leaked: {r_pre}"
+            # 2) Mid-flight E-stop MUST fail closed even if runner returns ok=True
+            state_box = {"calls": 0}
+            def snap_mid_estop():
+                state_box["calls"] += 1
+                if state_box["calls"] <= 2:
+                    return {"arm": {"estop": False, "torque_lock": True}, "crash_events": []}
+                return {"arm": {"estop": True, "estop_mode": "HOLD_BRAKE", "torque_lock": True}, "crash_events": []}
+            r_mid = pipe.execute_guarded({}, runner, world_snapshot_fn=snap_mid_estop)
+            assert r_mid["ok"] is False and r_mid["error_code"] == "ABORT_ESTOP_ACTIVE" and r_mid.get("runtime_estop_triggered"), f"mid estop faked ok: {r_mid}"
+            # 3) New physical crash during execution MUST fail closed even if runner returns ok=True
+            crash_box = {"calls": 0}
+            def snap_crash():
+                crash_box["calls"] += 1
+                if crash_box["calls"] <= 2:
+                    return {"arm": {"estop": False, "torque_lock": True}, "crash_events": []}
+                return {"arm": {"estop": False, "torque_lock": True}, "crash_events": [{"reason": "MIDAIR_DROP_CRASH"}]}
+            r_cr = pipe.execute_guarded({}, runner, world_snapshot_fn=snap_crash)
+            assert r_cr["ok"] is False and r_cr["error_code"] == "PHYSICAL_CRASH_DETECTED", f"crash faked ok: {r_cr}"
+            return "急停前锁存 0 执行拦截 + 运行中急停拒报 ok=True + 新增物理碰撞强制判负"
+        run_test("H18", "ExecutionGuardPipeline 内建急停锁存门禁与物理碰撞判负", h18)
+
+        # H19: ExecutionCancelToken Preemptive Subprocess Kill + PlanComposer Mid-Plan Abort
+        def h19():
+            import subprocess
+            from infal_harness import ExecutionCancelToken, PlanComposer, PlanStep
+            token = ExecutionCancelToken()
+            gen = token.generation()
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+            assert token.register_process(proc, expected_generation=gen) is True
+            killed = token.cancel("ESTOP_HOLD_BRAKE")
+            rc = proc.wait(timeout=3.0)
+            assert killed == 1 and rc != 0 and token.is_cancelled(gen), f"cancel failed: killed={killed} rc={rc}"
+            # Composer must abort remaining steps immediately when cancel_token is cancelled
+            composer = PlanComposer()
+            executed = []
+            plan = [PlanStep(skill_id="s1"), PlanStep(skill_id="s2")]
+            comp_res = composer.execute_plan(
+                "multi-step", plan,
+                lambda st, i, n: (executed.append(st.skill_id) or {"ok": True}),
+                cancel_token=token, expected_generation=gen,
+            )
+            assert comp_res["ok"] is False and comp_res["runtime_estop_triggered"] is True and len(executed) == 0, f"composer did not abort: {comp_res}"
+            return f"抢占取消立即终止在途子进程 (killed={killed}, rc={rc}) 并零执行中止 PlanComposer 后续步骤"
+        run_test("H19", "ExecutionCancelToken 实时抢占终止在途进程 + PlanComposer 中止", h19)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:

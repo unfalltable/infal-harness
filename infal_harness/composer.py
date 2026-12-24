@@ -22,6 +22,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .guards import ExecutionCancelToken, is_world_estopped
+
 
 @dataclass
 class PlanStep:
@@ -56,6 +58,8 @@ class PlanComposer:
         world_state_provider: Optional[Callable[[], Dict[str, Any]]] = None,
         arg_resolver: Optional[Callable[[PlanStep, Dict[str, Any]], Sequence[str]]] = None,
         fail_fast: bool = True,
+        cancel_token: Optional[ExecutionCancelToken] = None,
+        expected_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         total = len(steps)
@@ -76,11 +80,17 @@ class PlanComposer:
         reused_all = True
 
         for idx, step in enumerate(steps, start=1):
+            live_state = world_state_provider() if world_state_provider is not None else (
+                self.memory.get_world_state().get("snapshot", {}) if self.memory is not None else {}
+            )
+            if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or is_world_estopped(live_state):
+                all_ok = False
+                any_blocked = True
+                any_estop = True
+                break
+
             # Per-step dynamic re-sensing: refresh live world state & re-resolve symbolic object refs BEFORE executing step!
             if arg_resolver is not None:
-                live_state = world_state_provider() if world_state_provider is not None else (
-                    self.memory.get_world_state().get("snapshot", {}) if self.memory is not None else {}
-                )
                 resolved_args = list(arg_resolver(step, live_state))
                 step = PlanStep(
                     skill_id=step.skill_id,

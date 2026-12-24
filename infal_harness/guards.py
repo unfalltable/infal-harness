@@ -19,9 +19,116 @@ Decouples the universal lifecycle safety harness from domain-specific physical/b
 
 from __future__ import annotations
 
+import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+def is_world_estopped(snap: Optional[Dict[str, Any]]) -> bool:
+    """Return True if a Tier-0 world snapshot reports an active latched E-stop or disabled torque lock."""
+    if not isinstance(snap, dict):
+        return False
+    if bool(snap.get("estop")):
+        return True
+    arm = snap.get("arm")
+    if isinstance(arm, dict):
+        if bool(arm.get("estop")):
+            return True
+        if arm.get("torque_lock") is False or arm.get("torqueLock") is False:
+            return True
+        mode = str(arm.get("estop_mode") or arm.get("estopMode") or "").upper()
+        if mode in ("HOLD_BRAKE", "TORQUE_OFF"):
+            return True
+    return False
+
+
+def _incident_signature(snap: Optional[Dict[str, Any]]) -> Tuple[int, Any, int, Any]:
+    if not isinstance(snap, dict):
+        return (0, None, 0, None)
+    crashes = snap.get("crash_events") if isinstance(snap.get("crash_events"), list) else []
+    drops = snap.get("torque_off_drops") if isinstance(snap.get("torque_off_drops"), list) else []
+    return (
+        len(crashes),
+        crashes[-1] if crashes else None,
+        len(drops),
+        drops[-1] if drops else None,
+    )
+
+
+class ExecutionCancelToken:
+    """
+    Thread-safe preemptive cancellation & active subprocess termination primitive.
+    Allows an out-of-band E-stop / safety watchdog thread to abort in-flight Infal executions
+    immediately without waiting for coarse orchestrator locks.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._procs: List[subprocess.Popen] = []
+        self._generation: int = 0
+        self._reason: str = ""
+
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def is_cancelled(self, expected_generation: Optional[int] = None) -> bool:
+        with self._lock:
+            if expected_generation is not None and self._generation != expected_generation:
+                return True
+            return self._event.is_set()
+
+    def reason(self) -> str:
+        with self._lock:
+            return self._reason
+
+    def register_process(self, proc: subprocess.Popen, expected_generation: Optional[int] = None) -> bool:
+        """Register an active child process; returns False and terminates immediately if already cancelled."""
+        with self._lock:
+            cancelled = self._event.is_set() or (
+                expected_generation is not None and self._generation != expected_generation
+            )
+            if not cancelled:
+                self._procs.append(proc)
+                return True
+        self._terminate_proc(proc)
+        return False
+
+    def unregister_process(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._procs = [p for p in self._procs if p is not proc]
+
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen) -> None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.4)
+                except Exception:
+                    proc.kill()
+        except Exception:
+            pass
+
+    def cancel(self, reason: str = "ESTOP_PREEMPTED") -> int:
+        """Latch cancellation, bump generation, and immediately terminate all active child processes."""
+        with self._lock:
+            self._event.set()
+            self._generation += 1
+            self._reason = reason
+            procs = list(self._procs)
+            self._procs.clear()
+        for proc in procs:
+            self._terminate_proc(proc)
+        return len(procs)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._event.clear()
+            self._reason = ""
 
 
 @dataclass
@@ -78,8 +185,61 @@ class ExecutionGuardPipeline:
         runner_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
         *,
         world_snapshot_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+        cancel_token: Optional[ExecutionCancelToken] = None,
+        expected_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
         stages: List[Dict[str, Any]] = []
+
+        # Phase 0: Built-in Latched E-Stop & Preemptive Cancellation Gate (Fail-Closed)
+        if cancel_token is not None and cancel_token.is_cancelled(expected_generation):
+            msg = f"ABORT_ESTOP_ACTIVE: 执行已被紧急抢占取消 ({cancel_token.reason() or 'ESTOP'})"
+            stages.append({
+                "name": "🛑 急停抢占门禁 (ABORT_ESTOP_ACTIVE)",
+                "ok": False,
+                "ms": 0.0,
+                "code": "ABORT_ESTOP_ACTIVE",
+                "detail": msg,
+            })
+            return {
+                "ok": False,
+                "blocked": True,
+                "runtime_estop_triggered": True,
+                "error_code": "ABORT_ESTOP_ACTIVE",
+                "error": msg,
+                "stages": stages,
+                "retries": 0,
+                "execution": None,
+            }
+
+        pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else {}
+        if is_world_estopped(pre_snap):
+            gov_verdict = None
+            if self.governance is not None:
+                gov_verdict = self.governance.decide_retry(
+                    retries_done=0,
+                    declared_max_retries=self.max_retries,
+                    recoverable=False,
+                    estop_active=True,
+                )
+            msg = "ESTOP_LATCHED: 设备当前处于急停/卸力锁存态，未经显式复位禁止执行任何运动或操作！"
+            stages.append({
+                "name": "🛑 急停锁存硬门禁 (ABORT_ESTOP_ACTIVE)",
+                "ok": False,
+                "ms": 0.0,
+                "code": "ABORT_ESTOP_ACTIVE",
+                "detail": msg,
+            })
+            return {
+                "ok": False,
+                "blocked": True,
+                "runtime_estop_triggered": True,
+                "error_code": "ABORT_ESTOP_ACTIVE",
+                "error": msg,
+                "stages": stages,
+                "retries": 0,
+                "governance_verdict": gov_verdict,
+                "execution": None,
+            }
 
         # Phase 1: Deterministic Pre-Execution Interlocks
         for name, fn in self._pre_interlocks:
@@ -105,13 +265,90 @@ class ExecutionGuardPipeline:
                     "execution": None,
                 }
 
-        # Phase 2 & 3: Execute + Closed-Loop Post-Verification + Bounded Auto-Retry
-        pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else {}
+        # Phase 2 & 3: Execute + Built-in E-Stop/Crash Audit + Closed-Loop Post-Verification + Bounded Auto-Retry
+        pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else pre_snap
+        pre_incidents = _incident_signature(pre_snap)
         retries_done = 0
         last_exec: Dict[str, Any] = {}
 
         while True:
+            if cancel_token is not None and cancel_token.is_cancelled(expected_generation):
+                msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到急停抢占 ({cancel_token.reason() or 'ESTOP'})"
+                stages.append({
+                    "name": "🛑 急停抢占门禁 (ABORT_ESTOP_ACTIVE)",
+                    "ok": False,
+                    "ms": 0.0,
+                    "code": "ABORT_ESTOP_ACTIVE",
+                    "detail": msg,
+                })
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "runtime_estop_triggered": True,
+                    "error_code": "ABORT_ESTOP_ACTIVE",
+                    "error": msg,
+                    "stages": stages,
+                    "retries": retries_done,
+                    "execution": last_exec or None,
+                }
+
             last_exec = runner_fn(context)
+            post_snap = world_snapshot_fn() if world_snapshot_fn is not None else {}
+            post_estop = is_world_estopped(post_snap)
+            post_cancelled = bool(cancel_token is not None and cancel_token.is_cancelled(expected_generation))
+            post_incidents = _incident_signature(post_snap)
+            new_physical_incident = (post_incidents != pre_incidents) and (
+                post_incidents[0] > pre_incidents[0]
+                or post_incidents[1] != pre_incidents[1]
+                or post_incidents[2] > pre_incidents[2]
+                or post_incidents[3] != pre_incidents[3]
+            )
+
+            if post_cancelled or post_estop:
+                orig_err = str(last_exec.get("error") or last_exec.get("stdout") or "").strip()
+                msg = "ABORT_ESTOP_ACTIVE: 执行期间触发急停锁存或强制抢占取消，已中止后续动作并拒绝上报成功！"
+                if orig_err:
+                    msg = f"{msg}\n{orig_err}"
+                stages.append({
+                    "name": "🛑 运行中急停锁存中止 (ABORT_ESTOP_ACTIVE)",
+                    "ok": False,
+                    "ms": 0.0,
+                    "code": "ABORT_ESTOP_ACTIVE",
+                    "detail": msg,
+                })
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "runtime_estop_triggered": True,
+                    "error_code": "ABORT_ESTOP_ACTIVE",
+                    "error": msg,
+                    "stages": stages,
+                    "retries": retries_done,
+                    "execution": last_exec,
+                }
+
+            if new_physical_incident:
+                crashes = post_snap.get("crash_events") if isinstance(post_snap.get("crash_events"), list) else []
+                latest_reason = str(crashes[-1].get("reason") if crashes and isinstance(crashes[-1], dict) else "PHYSICAL_COLLISION_OR_DROP")
+                msg = f"PHYSICAL_CRASH_DETECTED: 闭环物理状态检测到新增碰撞/掉落事件 ({latest_reason})，严禁虚假上报成功！"
+                stages.append({
+                    "name": "🚨 物理结果核验失败 (PHYSICAL_CRASH_DETECTED)",
+                    "ok": False,
+                    "ms": 0.0,
+                    "code": "PHYSICAL_CRASH_DETECTED",
+                    "detail": msg,
+                })
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "runtime_estop_triggered": True,
+                    "error_code": "PHYSICAL_CRASH_DETECTED",
+                    "error": msg,
+                    "stages": stages,
+                    "retries": retries_done,
+                    "execution": last_exec,
+                }
+
             if not last_exec.get("ok"):
                 return {
                     "ok": False,
@@ -123,7 +360,6 @@ class ExecutionGuardPipeline:
                     "execution": last_exec,
                 }
 
-            post_snap = world_snapshot_fn() if world_snapshot_fn is not None else {}
             failed_v: Optional[PostVerifyResult] = None
             failed_name = ""
             for vname, vfn in self._post_verifiers:
@@ -152,7 +388,7 @@ class ExecutionGuardPipeline:
                     "execution": last_exec,
                 }
 
-            estop_active = bool(post_snap.get("estop") or (isinstance(post_snap.get("arm"), dict) and post_snap["arm"].get("estop")))
+            estop_active = is_world_estopped(post_snap)
             allow_retry = False
             retry_verdict: Optional[Dict[str, Any]] = None
             if self.governance is not None:
