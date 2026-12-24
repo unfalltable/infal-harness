@@ -236,6 +236,8 @@ class SkillDistiller:
         static_auditor: Optional[Callable[[str], List[str]]] = None,
         execute_now: bool = True,
         timeout: float = 25.0,
+        clarification_mode: Optional[str] = None,
+        human_confirmed_l2: bool = False,
     ) -> Dict[str, Any]:
         parsed_scope = scope if isinstance(scope, SkillScope) else SkillScope.parse(scope)
         safe_id = re.sub(r"[^a-z0-9_]", "_", skill_id.strip().lower()).strip("_")
@@ -257,23 +259,55 @@ class SkillDistiller:
                 return {"ok": False, "stage": "constitution_audit", "errors": audit_errs, "persisted": False, "governance_verdict": verdict}
             return {"ok": False, "stage": "constitution_audit", "errors": audit_errs, "persisted": False}
 
-        # Ephemeral one-off path: verify through real Infal check + test + Ed25519/TCB, execute, then clean!
+        eff_mode = (
+            "supervised"
+            if str(clarification_mode or getattr(self.vault, "clarification_mode", "autonomous")).strip().lower() == "supervised"
+            else "autonomous"
+        )
+
+        # Ephemeral one-off path: verify through real Infal clarify + check + test + Ed25519/TCB, execute, then clean!
         if parsed_scope == SkillScope.EPHEMERAL_ONCE:
             eph_tag = f"_eph_{safe_id}_{int(time.time() * 1000) % 100000}"
             eph_src = self.vault.vault_dir / f"{eph_tag}.infal"
             eph_ibc = self.vault.vault_dir / f"{eph_tag}.ibc.json"
             eph_src.write_text(source_code, encoding="utf-8")
             try:
+                clar = self.kernel.clarify_scan(eph_src, mode=eff_mode)
+                if hasattr(self.vault, "clarify_scans_total"):
+                    self.vault.clarify_scans_total += 1
+                if not clar["ok"]:
+                    if hasattr(self.vault, "clarify_blocked_total"):
+                        self.vault.clarify_blocked_total += 1
+                    return {
+                        "ok": False,
+                        "stage": "infal_clarify",
+                        "error_code": clar["error_code"] or "CLARIFICATION_BLOCKED",
+                        "error": clar["reason"],
+                        "detail": clar,
+                        "persisted": False,
+                    }
+                if eff_mode == "supervised" and clar["max_risk_tier"] == "L2" and not human_confirmed_l2:
+                    if hasattr(self.vault, "clarify_blocked_total"):
+                        self.vault.clarify_blocked_total += 1
+                    return {
+                        "ok": False,
+                        "stage": "infal_clarify",
+                        "error_code": "L2_HUMAN_CONFIRMATION_REQUIRED",
+                        "error": "SUPERVISED 模式拦截：一次性技能包含 L2 高风险操作，需人类确认 (human_confirmed_l2=True) 方可执行。",
+                        "detail": clar,
+                        "persisted": False,
+                    }
+
                 chk = self.kernel.check_file(eph_src)
                 if not chk["ok"]:
-                    return {"ok": False, "stage": "infal_check", "detail": chk, "persisted": False}
+                    return {"ok": False, "stage": "infal_check", "detail": chk, "clarification": clar, "persisted": False}
                 tst = self.kernel.test_file(eph_src)
                 if not tst["ok"]:
-                    return {"ok": False, "stage": "infal_test", "detail": tst, "persisted": False}
+                    return {"ok": False, "stage": "infal_test", "detail": tst, "clarification": clar, "persisted": False}
                 priv, pub = self.vault._ensure_keys()
                 sig = self.kernel.sign_and_verify(eph_src, eph_ibc, priv, pub)
                 if not sig["ok"]:
-                    return {"ok": False, "stage": "ed25519_tcb", "detail": sig, "persisted": False}
+                    return {"ok": False, "stage": "ed25519_tcb", "detail": sig, "clarification": clar, "persisted": False}
 
                 tcb_cnt = int(sig.get("invariantsPassed", 12))
                 gov_verdict: Optional[Dict[str, Any]] = None
@@ -299,6 +333,9 @@ class SkillDistiller:
                     "persisted": False,
                     "ephemeral_cleaned": True,
                     "tcb_invariants": tcb_cnt,
+                    "risk_tier": clar["max_risk_tier"],
+                    "disambiguation_status": clar["disambiguation_status"],
+                    "clarification": clar,
                     "governance_verdict": gov_verdict,
                     "execution": exec_res,
                 }
@@ -306,7 +343,7 @@ class SkillDistiller:
                 eph_src.unlink(missing_ok=True)
                 eph_ibc.unlink(missing_ok=True)
 
-        # Atomic reusable path: full 4-stage gate + register in Vault (+ optional immediate execution)
+        # Atomic reusable path: full 5-stage gate (incl. clarify) + register in Vault (+ optional immediate execution)
         reg = self.vault.register_verified_skill(
             skill_id=safe_id,
             title=title,
@@ -316,6 +353,8 @@ class SkillDistiller:
             fast_triggers=fast_triggers,
             constitution_sha256=constitution_sha256,
             static_auditor=auditor,
+            clarification_mode=eff_mode,
+            human_confirmed_l2=human_confirmed_l2,
         )
         if not reg["ok"]:
             return {**reg, "scope": parsed_scope.value, "persisted": False}

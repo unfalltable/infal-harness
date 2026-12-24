@@ -763,6 +763,131 @@ def main() -> int:
             return f"抢占取消立即终止在途子进程 (killed={killed}, rc={rc}) 并零执行中止 PlanComposer 后续步骤"
         run_test("H19", "ExecutionCancelToken 实时抢占终止在途进程 + PlanComposer 中止", h19)
 
+        # H20: Mandatory Compile-Time 5D Disambiguation & V2.1 L2 Objective Risk Gate (`infal clarify scan`)
+        def h20():
+            ws20 = tmp_root / "ws_h20_clarify"
+            const20 = ws20 / "const20.infal"
+            ws20.mkdir(parents=True, exist_ok=True)
+            const20.write_text(BASE_CONSTITUTION, encoding="utf-8")
+            with InfalHarness(ws20, const20, clarification_mode="supervised") as h20_ctx:
+                # 1) Unresolved 5D ambiguity MUST be hard-rejected even in autonomous mode!
+                ambig_src = """#程序 模糊日志分析
+#读取 日志
+#筛选 异常 记录
+#返回 结果
+"""
+                r_amb = h20_ctx.vault.register_verified_skill(
+                    skill_id="skill_ambig_5d",
+                    title="模糊日志分析",
+                    description="含未闭环 5D 歧义的技能",
+                    source_code=ambig_src,
+                    clarification_mode="autonomous",
+                )
+                assert r_amb["ok"] is False and r_amb["stage"] == "infal_clarify" and r_amb.get("error_code") == "DISAMBIGUATION_OPEN", f"5D ambiguity leaked: {r_amb}"
+
+                # 2) L2 skill in SUPERVISED mode WITHOUT human_confirmed_l2 MUST be hard-rejected!
+                l2_skill = """程序：高风险L2受控动作技能
+底线：禁止整数溢出
+底线：最大步数 200000
+
+引入 "../const20.infal" 作为 宪法
+
+定义方法 执行受控动作，接收（值 为 整数），返回 字典<文本, 任意>
+  设 检查 为 宪法.校验目标范围(值)
+  如果 不是 检查["safe"] 则
+    返回 {"ok": 假, "reason": 检查["reason"]}
+  返回 {"ok": 真, "val": 值}
+
+测试 校验L2动作
+  设 结果 为 执行受控动作(88)
+  断言 结果["ok"] 等于 真，说明 "合法参数应通过"
+
+设 参数们 为 proc.args()
+如果 长度(参数们) 至少 1 则
+  打印 转JSON(执行受控动作(转整数(净化(参数们[0]))))
+否则
+  打印 转JSON({"ok": 真})
+"""
+                r_sup_blk = h20_ctx.vault.register_verified_skill(
+                    skill_id="skill_l2_guarded",
+                    title="高风险 L2 动作",
+                    description="调用关键规则的 L2 技能",
+                    source_code=l2_skill,
+                )
+                assert r_sup_blk["ok"] is False and r_sup_blk["stage"] == "infal_clarify" and r_sup_blk.get("error_code") == "L2_HUMAN_CONFIRMATION_REQUIRED", f"SUPERVISED L2 gate bypassed: {r_sup_blk}"
+
+                # 3) Explicit human_confirmed_l2=True clears SUPERVISED gate and persists risk_tier='L2' in SQLite!
+                r_sup_ok = h20_ctx.vault.register_verified_skill(
+                    skill_id="skill_l2_guarded",
+                    title="高风险 L2 动作",
+                    description="调用关键规则的 L2 技能",
+                    source_code=l2_skill,
+                    human_confirmed_l2=True,
+                )
+                assert r_sup_ok["ok"] is True and r_sup_ok["risk_tier"] == "L2" and r_sup_ok["disambiguation_status"] == "CLOSED", f"confirmed L2 failed: {r_sup_ok}"
+                st20 = h20_ctx.vault.stats()
+                assert st20["clarify_scans_total"] >= 3 and st20["clarify_blocked_total"] >= 2, f"clarify counters missing: {st20}"
+                return f"5D 歧义硬拦截(DISAMBIGUATION_OPEN) + SUPERVISED L2 未签字硬拦截 + 人类确认签字放行 (risk=L2, scans={st20['clarify_scans_total']}, blocked={st20['clarify_blocked_total']})"
+        run_test("H20", "编译期强制五维语义消歧与 V2.1 L2 风险门禁 (infal clarify)", h20)
+
+        # H21: Mandatory Runtime IntentClarificationGate in ExecutionGuardPipeline & PlanComposer
+        def h21():
+            from infal_harness import IntentAction, IntentClarificationGate, PlanComposer
+            gate = IntentClarificationGate()
+            entities = [
+                {"id": "cup", "name": "蓝色杯子", "aliases": ["杯子", "蓝杯"]},
+                {"id": "cube", "name": "黄色方块", "aliases": ["方块", "黄方块"]},
+            ]
+            pipe = ExecutionGuardPipeline(max_retries=1, intent_gate=gate)
+            ran = {"n": 0}
+            def runner(_ctx):
+                ran["n"] += 1
+                return {"ok": True}
+
+            # 1) Prohibition, conditional, unknown target in LLM JSON, implicit fallback -> ALL 0 runner calls!
+            r_proh = pipe.execute_guarded({}, runner, utterance="千万不要拿起蓝色杯子", known_entities=entities)
+            assert r_proh["ok"] is False and r_proh["error_code"] == "PROHIBITION_HONORED" and ran["n"] == 0, f"prohibition leaked: {r_proh}"
+
+            r_cond = pipe.execute_guarded({}, runner, utterance="如果桌上有紫色香蕉，就拿起蓝色杯子", known_entities=entities)
+            assert r_cond["ok"] is False and r_cond["error_code"] == "CONDITIONAL_OR_DEFERRED" and ran["n"] == 0, f"conditional leaked: {r_cond}"
+
+            r_llm_ghost = pipe.execute_guarded(
+                {}, runner,
+                resolved_intent={"decision": "REUSE", "skill_id": "skill_pickup_object", "requires_target": True, "target_name": "紫色兔子"},
+                known_entities=entities,
+            )
+            assert r_llm_ghost["ok"] is False and r_llm_ghost["error_code"] == "TARGET_OBJECT_NOT_FOUND" and ran["n"] == 0, f"ghost target leaked: {r_llm_ghost}"
+
+            r_fb = pipe.execute_guarded(
+                {}, runner,
+                resolved_intent={"decision": "REUSE", "skill_id": "skill_pickup_object", "implicit_fallback": True},
+                known_entities=entities,
+            )
+            assert r_fb["ok"] is False and r_fb["error_code"] == "IMPLICIT_FALLBACK_FORBIDDEN" and ran["n"] == 0, f"implicit fallback leaked: {r_fb}"
+
+            # 2) Keep-still returns ok=True HOLD_NO_OP with 0 runner calls!
+            r_hold = pipe.execute_guarded({}, runner, utterance="别松爪，保持不动", known_entities=entities)
+            assert r_hold["ok"] is True and r_hold.get("action") == IntentAction.HOLD_NO_OP.value and ran["n"] == 0, f"keep-still ran actuator: {r_hold}"
+
+            # 3) Contrastive negation resolves pronoun "它" cleanly
+            v_con = gate.evaluate_utterance("不要把蓝色杯子放到左边，把它放到右边", entities)
+            assert v_con.allowed is True and "蓝色杯子" in v_con.sanitized_utterance and "右边" in v_con.sanitized_utterance, f"contrastive failed: {v_con}"
+
+            # 4) PlanComposer atomically rejects multi-step plan BEFORE Step 1 if Step 2 requires clarification!
+            comp = PlanComposer(intent_gate=gate)
+            steps_ran = []
+            c_res = comp.execute_plan(
+                "先把杯子放左边，再把紫色兔子放右边",
+                [PlanStep(skill_id="skill_pick_and_place", utterance="把蓝色杯子放左边"), PlanStep(skill_id="", decision="CLARIFY", utterance="把紫色兔子放右边")],
+                lambda st, i, n: (steps_ran.append(st.skill_id) or {"ok": True}),
+                world_state_provider=lambda: {"objects": entities},
+            )
+            assert c_res["ok"] is False and c_res.get("blocked") is True and len(steps_ran) == 0, f"composer ran step 1 before rejecting bad step 2: {c_res}"
+            gs = gate.stats()
+            assert gs["evaluated_count"] >= 6 and gs["blocked_count"] >= 4, f"intent gate stats missing: {gs}"
+            return f"禁止/条件/幻觉目标/隐式兜底 0 执行硬拒 + 保静 HOLD_NO_OP + 指代消歧 + PlanComposer 整单前置拒执 (eval={gs['evaluated_count']}, blocked={gs['blocked_count']})"
+        run_test("H21", "运行期强制 IntentClarificationGate（离线与 LLM 统一 Fail-Closed 门禁）", h21)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:

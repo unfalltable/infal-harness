@@ -23,7 +23,9 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .clarification import ClarificationVerdict, IntentAction, IntentClarificationGate
 
 
 def is_world_estopped(snap: Optional[Dict[str, Any]]) -> bool:
@@ -163,9 +165,15 @@ class ExecutionGuardPipeline:
       pre_interlocks -> run verified Infal skill -> post_verifiers (+ bounded auto-retry recovery).
     """
 
-    def __init__(self, max_retries: int = 1, governance: Optional[Any] = None) -> None:
+    def __init__(
+        self,
+        max_retries: int = 1,
+        governance: Optional[Any] = None,
+        intent_gate: Optional[IntentClarificationGate] = None,
+    ) -> None:
         self.max_retries = max(0, int(max_retries))
         self.governance = governance
+        self.intent_gate = intent_gate
         self._pre_interlocks: List[Tuple[str, PreInterlockFn]] = []
         self._post_verifiers: List[Tuple[str, PostVerifierFn]] = []
         self._before_retry: Optional[BeforeRetryFn] = None
@@ -187,6 +195,10 @@ class ExecutionGuardPipeline:
         world_snapshot_fn: Optional[Callable[[], Dict[str, Any]]] = None,
         cancel_token: Optional[ExecutionCancelToken] = None,
         expected_generation: Optional[int] = None,
+        intent_verdict: Optional[ClarificationVerdict] = None,
+        utterance: Optional[str] = None,
+        resolved_intent: Optional[Dict[str, Any]] = None,
+        known_entities: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         stages: List[Dict[str, Any]] = []
 
@@ -240,6 +252,64 @@ class ExecutionGuardPipeline:
                 "governance_verdict": gov_verdict,
                 "execution": None,
             }
+
+        # Phase 0.5: Mandatory Runtime Intent Clarification & Fail-Closed Disambiguation Gate
+        active_gate = self.intent_gate
+        eff_verdict = intent_verdict
+        if eff_verdict is None and active_gate is not None:
+            raw_utt = utterance if utterance is not None else context.get("utterance")
+            ents = known_entities if known_entities is not None else (
+                pre_snap.get("objects") if isinstance(pre_snap, dict) else None
+            )
+            if isinstance(raw_utt, str) and raw_utt.strip():
+                v_utt = active_gate.evaluate_utterance(raw_utt, ents)
+                if (not v_utt.allowed) or v_utt.action == IntentAction.HOLD_NO_OP.value:
+                    eff_verdict = v_utt
+            if eff_verdict is None:
+                res_int = resolved_intent if resolved_intent is not None else context.get("resolved_intent")
+                if isinstance(res_int, dict):
+                    v_int = active_gate.validate_resolved_intent(res_int, ents)
+                    if not v_int.allowed:
+                        eff_verdict = v_int
+
+        if eff_verdict is not None:
+            if eff_verdict.action == IntentAction.HOLD_NO_OP.value:
+                stages.append({
+                    "name": f"🛡️ 意图保静门禁 ({eff_verdict.code})",
+                    "ok": True,
+                    "ms": 0.0,
+                    "code": eff_verdict.code,
+                    "detail": eff_verdict.reason,
+                })
+                return {
+                    "ok": True,
+                    "blocked": False,
+                    "action": IntentAction.HOLD_NO_OP.value,
+                    "clarification": eff_verdict.to_dict(),
+                    "stages": stages,
+                    "retries": 0,
+                    "execution": None,
+                }
+            if not eff_verdict.allowed:
+                is_estop = eff_verdict.action == IntentAction.ESTOP.value
+                stages.append({
+                    "name": f"💬 意图消歧/澄清门禁 ({eff_verdict.code})",
+                    "ok": False,
+                    "ms": 0.0,
+                    "code": eff_verdict.code,
+                    "detail": eff_verdict.reason,
+                })
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "runtime_estop_triggered": is_estop,
+                    "error_code": eff_verdict.code,
+                    "error": eff_verdict.reason,
+                    "clarification": eff_verdict.to_dict(),
+                    "stages": stages,
+                    "retries": 0,
+                    "execution": None,
+                }
 
         # Phase 1: Deterministic Pre-Execution Interlocks
         for name, fn in self._pre_interlocks:

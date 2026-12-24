@@ -4,6 +4,12 @@ Skill Distillation, Multi-Step Atomic Composition, Closed-Loop Guard, and
 Constitutional Governance SDK for Infal Verifiable Agents & Robots.
 """
 
+from .clarification import (
+    ClarificationVerdict,
+    IntentAction,
+    IntentClarificationGate,
+    match_entity_in_text,
+)
 from .composer import PlanComposer, PlanStep
 from .core import (
     ConstitutionGovernor,
@@ -56,6 +62,10 @@ __all__ = [
     "strip_spec_blocks",
     "PlanStep",
     "PlanComposer",
+    "IntentAction",
+    "ClarificationVerdict",
+    "IntentClarificationGate",
+    "match_entity_in_text",
     "ExecutionCancelToken",
     "ExecutionGuardPipeline",
     "InterlockResult",

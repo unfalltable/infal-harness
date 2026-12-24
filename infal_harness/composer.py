@@ -22,6 +22,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
+from .clarification import IntentAction, IntentClarificationGate
 from .guards import ExecutionCancelToken, is_world_estopped
 
 
@@ -45,8 +46,13 @@ class PlanComposer:
     one-off composite skills or hardcoding multi-step coordinates.
     """
 
-    def __init__(self, memory: Any = None) -> None:
+    def __init__(
+        self,
+        memory: Any = None,
+        intent_gate: Optional[IntentClarificationGate] = None,
+    ) -> None:
         self.memory = memory
+        self.intent_gate = intent_gate
         self.composed_tasks_executed: int = 0
 
     def execute_plan(
@@ -72,6 +78,55 @@ class PlanComposer:
                 "error": "EMPTY_COMPOSE_PLAN",
                 "elapsed_ms": 0.0,
             }
+
+        # Atomic pre-validation across ALL steps via IntentClarificationGate BEFORE Step 1 runs!
+        if self.intent_gate is not None:
+            init_state = world_state_provider() if world_state_provider is not None else (
+                self.memory.get_world_state().get("snapshot", {}) if self.memory is not None else {}
+            )
+            known_ents = init_state.get("objects") if isinstance(init_state, dict) else None
+            if goal_utterance:
+                gv = self.intent_gate.evaluate_utterance(goal_utterance, known_ents)
+                if (not gv.allowed) or gv.action == IntentAction.HOLD_NO_OP.value:
+                    return {
+                        "ok": gv.action == IntentAction.HOLD_NO_OP.value,
+                        "blocked": not gv.allowed,
+                        "runtime_estop_triggered": gv.action == IntentAction.ESTOP.value,
+                        "composed_plan": True,
+                        "step_count": total,
+                        "steps": [],
+                        "error_code": gv.code,
+                        "error": gv.reason,
+                        "clarification": gv.to_dict(),
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                    }
+            for s_idx, st in enumerate(steps, start=1):
+                if str(st.decision or "").strip().upper() == "CLARIFY" or not str(st.skill_id or "").strip():
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "composed_plan": True,
+                        "step_count": total,
+                        "steps": [],
+                        "error_code": "COMPOUND_STEP_CLARIFY_REQUIRED",
+                        "error": f"多步计划第 {s_idx} 步需要澄清或缺少技能 ID，整单提前拒绝（零动作）。",
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                    }
+                if st.utterance:
+                    sv = self.intent_gate.evaluate_utterance(st.utterance, known_ents, record_stats=False)
+                    if not sv.allowed:
+                        return {
+                            "ok": False,
+                            "blocked": True,
+                            "runtime_estop_triggered": sv.action == IntentAction.ESTOP.value,
+                            "composed_plan": True,
+                            "step_count": total,
+                            "steps": [],
+                            "error_code": sv.code,
+                            "error": f"多步计划第 {s_idx} 步未通过意图澄清门禁：{sv.reason}（整单拒绝，零动作）。",
+                            "clarification": sv.to_dict(),
+                            "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                        }
 
         step_results: List[Dict[str, Any]] = []
         all_ok = True

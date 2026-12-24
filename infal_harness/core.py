@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from .clarification import ClarificationVerdict, IntentClarificationGate
 from .composer import PlanComposer
 from .distillation import SkillDistiller
 from .governance import GovernanceKernelBridge
@@ -167,6 +168,105 @@ class InfalKernelBridge:
             return {"ok": ok, "proved": bool(data.get("proved")), "certificateHash": data.get("certificateHash", ""), "diagnostics": data.get("diagnostics", []), "raw": data}
         except Exception:
             return {"ok": False, "proved": False, "diagnostics": [{"message": (out or err)[:400]}]}
+
+    def clarify_scan(self, src_path: Path, mode: str = "autonomous") -> Dict[str, Any]:
+        """
+        Run the real Infal compiler 5D disambiguation & V2.1 L0/L1/L2 objective risk-tier gate
+        (`infal clarify scan <file> --mode <autonomous|supervised> --json`).
+        Read-only, deterministic (~25ms), zero external LLM stall.
+        """
+        eff_mode = "supervised" if str(mode or "").strip().lower() == "supervised" else "autonomous"
+        t0 = time.monotonic()
+        code, out, err = self.exec_cli(
+            ["clarify", "scan", str(src_path), "--mode", eff_mode, "--json"],
+            cwd=src_path.parent,
+        )
+        ms = round((time.monotonic() - t0) * 1000, 1)
+        try:
+            data = json.loads(out)
+        except Exception:
+            return {
+                "ok": False,
+                "error_code": "CLARIFY_SCAN_FAILED",
+                "reason": (out or err or f"infal clarify scan exited {code}")[:400],
+                "mode": eff_mode.upper(),
+                "disambiguation_status": "ERROR",
+                "pending_5d_questions": [],
+                "blocked": True,
+                "blocking_reasons": ["CLARIFY_SCAN_UNPARSEABLE"],
+                "max_risk_tier": "L2",
+                "l2_functions": [],
+                "clues_count": 0,
+                "l2_clues": [],
+                "ms": ms,
+                "raw": {},
+            }
+
+        disambig_status = str(data.get("disambiguationStatus") or "CLOSED").upper()
+        pending_5d = list(data.get("pending5DQuestions") or [])
+        blocked = bool(data.get("blocked", False))
+        blocking_reasons = list(data.get("blockingReasons") or [])
+        risk_profiles = list(data.get("riskProfiles") or [])
+        clues = list(data.get("clues") or [])
+
+        tier_rank = {"L0": 0, "L1": 1, "L2": 2}
+        max_tier = "L0"
+        l2_functions: List[Dict[str, Any]] = []
+        src_resolved = str(Path(src_path).resolve()).lower()
+        local_l2_functions: List[Dict[str, Any]] = []
+        for rp in risk_profiles:
+            if not isinstance(rp, dict):
+                continue
+            tier = str(rp.get("riskTier") or "L0").upper()
+            if tier_rank.get(tier, 0) > tier_rank.get(max_tier, 0):
+                max_tier = tier
+            if tier == "L2":
+                entry = {
+                    "function": str(rp.get("function") or ""),
+                    "file": str(rp.get("file") or ""),
+                    "line": int(rp.get("line") or 0),
+                    "evidence": list(rp.get("riskEvidence") or []),
+                    "reachable_caps": list(rp.get("reachableCaps") or []),
+                }
+                l2_functions.append(entry)
+                if str(rp.get("file") or "").lower() == src_resolved:
+                    local_l2_functions.append(entry)
+
+        l2_clues = [c for c in clues if isinstance(c, dict) and str(c.get("compilerRiskTier") or "").upper() == "L2"]
+
+        error_code = ""
+        reason = ""
+        if code != 0 or not bool(data.get("ok", False)):
+            error_code = "CLARIFY_SCAN_FAILED"
+            reason = str(data.get("error") or out or err)[:300]
+        elif disambig_status != "CLOSED" or len(pending_5d) > 0:
+            error_code = "DISAMBIGUATION_OPEN"
+            sample_q = "; ".join(str(q.get("question") or "") for q in pending_5d[:3])
+            reason = f"存在 {len(pending_5d)} 项未闭环的 5D 语义歧义 ({disambig_status})：{sample_q}"
+        elif blocked:
+            error_code = "CLARIFICATION_BLOCKED"
+            reason = "; ".join(str(r) for r in blocking_reasons[:4]) or "澄清门禁阻断（存在未确认或过期/被覆写的高风险假设）"
+
+        return {
+            "ok": (error_code == ""),
+            "error_code": error_code,
+            "reason": reason,
+            "mode": str(data.get("mode") or eff_mode.upper()).upper(),
+            "disambiguation_status": disambig_status,
+            "pending_5d_questions": pending_5d,
+            "blocked": blocked,
+            "blocking_reasons": blocking_reasons,
+            "pending_l2_ids": list(data.get("pendingL2Ids") or []),
+            "overridden_ids": list(data.get("overriddenIds") or []),
+            "stale_assumption_ids": list(data.get("staleAssumptionIds") or []),
+            "max_risk_tier": max_tier,
+            "l2_functions": local_l2_functions or l2_functions,
+            "all_l2_functions_count": len(l2_functions),
+            "clues_count": len(clues),
+            "l2_clues": l2_clues[:10],
+            "ms": ms,
+            "raw": data,
+        }
 
     def test_file(self, src_path: Path) -> Dict[str, Any]:
         code, out, err = self.exec_cli(["test", str(src_path), "--no-ai", "--json"], cwd=src_path.parent)
@@ -465,12 +565,16 @@ class SkillVaultManager:
         db_path: Path,
         kernel: InfalKernelBridge,
         embed_fn: Optional[Callable[[str], Sequence[float]]] = None,
+        clarification_mode: str = "autonomous",
     ) -> None:
         self.vault_dir = Path(vault_dir)
         self.vault_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = Path(db_path)
         self.kernel = kernel
         self.embed_fn = embed_fn
+        self.clarification_mode = "supervised" if str(clarification_mode or "").strip().lower() == "supervised" else "autonomous"
+        self.clarify_scans_total: int = 0
+        self.clarify_blocked_total: int = 0
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
@@ -513,6 +617,12 @@ class SkillVaultManager:
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(skills)").fetchall()}
             if "embedding_json" not in cols:
                 self._conn.execute("ALTER TABLE skills ADD COLUMN embedding_json TEXT DEFAULT ''")
+            if "risk_tier" not in cols:
+                self._conn.execute("ALTER TABLE skills ADD COLUMN risk_tier TEXT NOT NULL DEFAULT 'L0'")
+            if "disambiguation_status" not in cols:
+                self._conn.execute("ALTER TABLE skills ADD COLUMN disambiguation_status TEXT NOT NULL DEFAULT 'CLOSED'")
+            if "clarification_mode" not in cols:
+                self._conn.execute("ALTER TABLE skills ADD COLUMN clarification_mode TEXT NOT NULL DEFAULT 'autonomous'")
             self._conn.commit()
 
     def _invalidate_index_cache(self) -> None:
@@ -549,8 +659,10 @@ class SkillVaultManager:
         fast_triggers: Sequence[str] = (),
         constitution_sha256: str = "",
         static_auditor: Optional[Callable[[str], List[str]]] = None,
+        clarification_mode: Optional[str] = None,
+        human_confirmed_l2: bool = False,
     ) -> Dict[str, Any]:
-        """Run mandatory 4-stage Infal gate, sign with Ed25519 + 943-LOC TCB, and index in SQLite."""
+        """Run mandatory 5-stage Infal gate (audit -> clarify/disambiguate -> check -> test -> Ed25519+TCB) and index in SQLite."""
         safe_id = re.sub(r"[^a-z0-9_]", "_", skill_id.strip().lower()).strip("_")
         if not safe_id:
             return {"ok": False, "stage": "id", "error": "Invalid empty skill_id"}
@@ -560,22 +672,53 @@ class SkillVaultManager:
             if errs:
                 return {"ok": False, "stage": "constitution_audit", "errors": errs}
 
+        eff_mode = (
+            "supervised"
+            if str(clarification_mode or self.clarification_mode).strip().lower() == "supervised"
+            else "autonomous"
+        )
         cand_src = self.vault_dir / f"_cand_{safe_id}.infal"
         cand_ibc = self.vault_dir / f"_cand_{safe_id}.ibc.json"
         cand_src.write_text(source_code, encoding="utf-8")
         try:
+            # Mandatory 5D Disambiguation & V2.1 Objective Risk-Tier Gate (cannot be bypassed!)
+            clar = self.kernel.clarify_scan(cand_src, mode=eff_mode)
+            with self._lock:
+                self.clarify_scans_total += 1
+            if not clar["ok"]:
+                with self._lock:
+                    self.clarify_blocked_total += 1
+                return {
+                    "ok": False,
+                    "stage": "infal_clarify",
+                    "error_code": clar["error_code"] or "CLARIFICATION_BLOCKED",
+                    "error": clar["reason"],
+                    "detail": clar,
+                }
+            if eff_mode == "supervised" and clar["max_risk_tier"] == "L2" and not human_confirmed_l2:
+                with self._lock:
+                    self.clarify_blocked_total += 1
+                fn_names = ", ".join(f["function"] for f in clar["l2_functions"][:5] if f.get("function"))
+                return {
+                    "ok": False,
+                    "stage": "infal_clarify",
+                    "error_code": "L2_HUMAN_CONFIRMATION_REQUIRED",
+                    "error": f"SUPERVISED 模式拦截：技能包含 L2 高风险操作 ({fn_names or 'L2'})，需人类确认 (human_confirmed_l2=True) 后方可签名入库。",
+                    "detail": clar,
+                }
+
             chk = self.kernel.check_file(cand_src)
             if not chk["ok"]:
-                return {"ok": False, "stage": "infal_check", "detail": chk}
+                return {"ok": False, "stage": "infal_check", "detail": chk, "clarification": clar}
 
             tst = self.kernel.test_file(cand_src)
             if not tst["ok"]:
-                return {"ok": False, "stage": "infal_test", "detail": tst}
+                return {"ok": False, "stage": "infal_test", "detail": tst, "clarification": clar}
 
             priv, pub = self._ensure_keys()
             sig = self.kernel.sign_and_verify(cand_src, cand_ibc, priv, pub)
             if not sig["ok"]:
-                return {"ok": False, "stage": "ed25519_tcb", "detail": sig}
+                return {"ok": False, "stage": "ed25519_tcb", "detail": sig, "clarification": clar}
 
             final_src = self.vault_dir / f"{safe_id}.infal"
             final_ibc = self.vault_dir / f"{safe_id}.ibc.json"
@@ -592,8 +735,9 @@ class SkillVaultManager:
                     INSERT INTO skills(
                         skill_id, title, description, tags_json, fast_triggers_json, embedding_json,
                         source_path, ibc_path, source_sha256, ibc_sha256, constitution_sha256,
+                        risk_tier, disambiguation_status, clarification_mode,
                         status, invalidated_reason, reuse_count, created_at, last_used_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', 1, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', '', 1, ?, ?)
                     ON CONFLICT(skill_id) DO UPDATE SET
                         title=excluded.title,
                         description=excluded.description,
@@ -605,6 +749,9 @@ class SkillVaultManager:
                         source_sha256=excluded.source_sha256,
                         ibc_sha256=excluded.ibc_sha256,
                         constitution_sha256=excluded.constitution_sha256,
+                        risk_tier=excluded.risk_tier,
+                        disambiguation_status=excluded.disambiguation_status,
+                        clarification_mode=excluded.clarification_mode,
                         status='active',
                         invalidated_reason='',
                         last_used_at=excluded.last_used_at
@@ -615,6 +762,7 @@ class SkillVaultManager:
                         json.dumps(list(fast_triggers), ensure_ascii=False),
                         emb_json,
                         str(final_src), str(final_ibc), src_sha, ibc_sha, constitution_sha256,
+                        clar["max_risk_tier"], clar["disambiguation_status"], eff_mode,
                         now, now,
                     ),
                 )
@@ -627,6 +775,17 @@ class SkillVaultManager:
                 "ibc_sha256": ibc_sha,
                 "tcb_invariants": sig.get("invariantsPassed", 12),
                 "tests_passed": tst["passed"],
+                "risk_tier": clar["max_risk_tier"],
+                "disambiguation_status": clar["disambiguation_status"],
+                "clarification_mode": eff_mode,
+                "clarification": {
+                    "mode": clar["mode"],
+                    "max_risk_tier": clar["max_risk_tier"],
+                    "disambiguation_status": clar["disambiguation_status"],
+                    "l2_functions": clar["l2_functions"],
+                    "clues_count": clar["clues_count"],
+                    "ms": clar["ms"],
+                },
             }
         finally:
             cand_src.unlink(missing_ok=True)
@@ -1001,10 +1160,12 @@ class SkillVaultManager:
         fast_triggers: Sequence[str] = (),
         constitution_sha256: str = "",
         static_auditor: Optional[Callable[[str], List[str]]] = None,
+        clarification_mode: Optional[str] = None,
+        human_confirmed_l2: bool = False,
     ) -> Dict[str, Any]:
         """
         Fail-Closed atomic skill consolidation:
-          1. Verifies & signs `merged_source_code` through the full 4-stage Infal gate + Ed25519 + 943-LOC TCB.
+          1. Verifies & signs `merged_source_code` through the full 5-stage Infal gate (incl. clarify) + Ed25519 + 943-LOC TCB.
           2. If ANY gate fails, leaves all original `source_skill_ids` untouched!
           3. On success, inherits combined reuse counts and archives old fragmented skills cleanly.
         """
@@ -1030,6 +1191,8 @@ class SkillVaultManager:
             fast_triggers=fast_triggers,
             constitution_sha256=constitution_sha256,
             static_auditor=static_auditor,
+            clarification_mode=clarification_mode,
+            human_confirmed_l2=human_confirmed_l2,
         )
         combined_reuse = sum(int(r["reuse_count"]) for r in existing_rows)
         tcb_cnt = int(reg.get("tcb_invariants", 0)) if reg["ok"] else 0
@@ -1121,12 +1284,15 @@ class SkillVaultManager:
             self._conn.commit()
             self._invalidate_index_cache()
 
-    def stats(self) -> Dict[str, int]:
-        out = {"active": 0, "archived": 0, "invalidated": 0}
+    def stats(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"active": 0, "archived": 0, "invalidated": 0}
         with self._lock:
             for r in self._conn.execute("SELECT status, COUNT(*) AS c FROM skills GROUP BY status").fetchall():
                 out[str(r["status"])] = int(r["c"])
-        out["total"] = sum(out.values())
+            out["total"] = int(out["active"]) + int(out["archived"]) + int(out["invalidated"])
+            out["clarification_mode"] = self.clarification_mode
+            out["clarify_scans_total"] = self.clarify_scans_total
+            out["clarify_blocked_total"] = self.clarify_blocked_total
         return out
 
 
@@ -1210,9 +1376,10 @@ class ConstitutionGovernor:
         tmp = self.constitution_file.parent / "_cand_governor_const.infal"
         tmp.write_text(cand_src, encoding="utf-8")
         try:
-            chk = self.kernel.check_file(tmp)
-            tst = self.kernel.test_file(tmp) if chk["ok"] else {"ok": False, "passed": 0, "total": 0}
-            ver = {"ok": bool(chk["ok"] and tst["ok"]), "check": chk, "test": tst}
+            clar = self.kernel.clarify_scan(tmp, mode="autonomous")
+            chk = self.kernel.check_file(tmp) if clar["ok"] else {"ok": False, "proved": False}
+            tst = self.kernel.test_file(tmp) if (clar["ok"] and chk["ok"]) else {"ok": False, "passed": 0, "total": 0}
+            ver = {"ok": bool(clar["ok"] and chk["ok"] and tst["ok"]), "clarify": clar, "check": chk, "test": tst}
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -1263,10 +1430,13 @@ class ConstitutionGovernor:
         tmp = self.constitution_file.parent / "_cand_governor_approve.infal"
         tmp.write_text(cand_src, encoding="utf-8")
         try:
+            clar = self.kernel.clarify_scan(tmp, mode="autonomous")
+            if not clar["ok"]:
+                return {"ok": False, "error": f"Candidate constitution failed infal clarify: {clar['reason']}", "clarify": clar}
             chk = self.kernel.check_file(tmp)
             tst = self.kernel.test_file(tmp) if chk["ok"] else {"ok": False}
             if not (chk["ok"] and tst["ok"]):
-                return {"ok": False, "error": "Candidate constitution failed infal check/test", "check": chk, "test": tst}
+                return {"ok": False, "error": "Candidate constitution failed infal check/test", "clarify": clar, "check": chk, "test": tst}
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -1317,6 +1487,7 @@ class InfalHarness:
         infal_bin: str = "",
         max_working_turns: int = 10,
         embed_fn: Optional[Callable[[str], Sequence[float]]] = None,
+        clarification_mode: str = "autonomous",
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -1327,21 +1498,27 @@ class InfalHarness:
 
         self.kernel = InfalKernelBridge(infal_bin=infal_bin, work_dir=self.workspace_dir)
         self.memory = MemoryStore(self.db_path, max_working_turns=max_working_turns)
-        self.vault = SkillVaultManager(self.vault_dir, self.db_path, self.kernel, embed_fn=embed_fn)
+        self.vault = SkillVaultManager(
+            self.vault_dir, self.db_path, self.kernel,
+            embed_fn=embed_fn, clarification_mode=clarification_mode,
+        )
         self.governance = GovernanceKernelBridge(self.workspace_dir / "governance", self.db_path, self.kernel, self.vault)
         self.vault.governance = self.governance
         self.constitution = ConstitutionGovernor(
             self.constitution_file, self.profile_file, self.kernel, self.vault, governance=self.governance
         )
+        self.intent_gate = IntentClarificationGate()
         self.distiller = SkillDistiller(self.vault, self.kernel, governance=self.governance)
-        self.composer = PlanComposer(self.memory)
-        self.guards = ExecutionGuardPipeline(max_retries=1, governance=self.governance)
+        self.composer = PlanComposer(self.memory, intent_gate=self.intent_gate)
+        self.guards = ExecutionGuardPipeline(max_retries=1, governance=self.governance, intent_gate=self.intent_gate)
 
     def stats(self) -> Dict[str, Any]:
         return {
             "memory": self.memory.stats(),
             "vault": self.vault.stats(),
             "governance_kernel": self.governance.stats(),
+            "intent_clarification": self.intent_gate.stats(),
+            "clarification_mode": self.vault.clarification_mode,
             "distilled_count": self.distiller.distilled_count,
             "ephemeral_cleaned_count": self.distiller.ephemeral_cleaned_count,
             "composed_tasks_executed": self.composer.composed_tasks_executed,

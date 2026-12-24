@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""
+Runtime Intent Clarification & Fail-Closed Disambiguation Gate (`infal_harness.clarification`)
+=============================================================================================
+
+Provides a mandatory, domain-agnostic Fail-Closed gate at the entry of `InfalHarness`
+(wired directly into `ExecutionGuardPipeline` and `PlanComposer`) so neither offline rule
+planners nor external Cloud/Local LLMs can silently misroute ambiguous, negated, empty,
+contradictory, or non-existent-target utterances into physical/business side effects:
+
+  1. Preemptive E-Stop & Explicit Reset Detection (highest priority, before execution locks)
+  2. Explicit Keep-Still / Hold-No-Op Protection (zero actuator writes)
+  3. Non-Action / Revocation / Meta-Query / Unmet-Conditional / Physical-Contradiction Guard
+  4. Prohibition & Contrastive-Negation Resolution ("千万不要..." -> zero action;
+     "不要拿A，请拿B" -> strips negated clause and resolves pronoun "它" cleanly)
+  5. Structured Plan / Intent Contract Validator for BOTH offline & LLM JSON outputs:
+     - Hard-blocks `decision == "CLARIFY"` / `intent_kind == "clarify"`
+     - Hard-blocks implicit fallback guessing (`implicit_fallback=True`)
+     - Hard-blocks missing/unknown target entities and self-contradictory destinations
+     - Atomically pre-validates multi-step `COMPOSE` plans before Step 1 runs
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+class IntentAction(str, Enum):
+    EXECUTE = "EXECUTE"
+    CLARIFY_REQUIRED = "CLARIFY_REQUIRED"
+    ESTOP = "ESTOP"
+    ESTOP_RESET = "ESTOP_RESET"
+    HOLD_NO_OP = "HOLD_NO_OP"
+
+
+@dataclass
+class ClarificationVerdict:
+    allowed: bool
+    action: str
+    code: str
+    reason: str
+    sanitized_utterance: str = ""
+    suggestions: List[str] = field(default_factory=list)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "allowed": self.allowed,
+            "action": self.action,
+            "code": self.code,
+            "reason": self.reason,
+            "sanitized_utterance": self.sanitized_utterance,
+            "suggestions": list(self.suggestions),
+            "metadata": dict(self.metadata),
+        }
+
+
+def _entity_terms(entity: Dict[str, Any]) -> List[str]:
+    terms: List[str] = []
+    for k in ("name", "id"):
+        v = str(entity.get(k) or "").strip()
+        if v:
+            terms.append(v)
+    for al in entity.get("aliases", []) or []:
+        s = str(al or "").strip()
+        if s and s not in terms:
+            terms.append(s)
+    return terms
+
+
+def match_entity_in_text(
+    text: str,
+    entities: Optional[Sequence[Dict[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    """Deterministic longest-alias match against live known entities (NEVER defaults to entities[0])."""
+    if not text or not entities:
+        return None
+    low = text.lower()
+    best: Optional[Tuple[int, Dict[str, Any]]] = None
+    for ent in entities:
+        if not isinstance(ent, dict):
+            continue
+        for term in _entity_terms(ent):
+            t_low = term.lower()
+            if t_low and t_low in low:
+                if best is None or len(t_low) > best[0]:
+                    best = (len(t_low), ent)
+    return best[1] if best is not None else None
+
+
+class IntentClarificationGate:
+    """
+    Mandatory Fail-Closed runtime disambiguation & clarification gate for `InfalHarness`.
+    Thread-safe with structured audit counters exposed in `InfalHarness.stats()`.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self.evaluated_count: int = 0
+        self.blocked_count: int = 0
+        self.estop_preempt_count: int = 0
+        self.clarify_count: int = 0
+        self.by_code: Dict[str, int] = {}
+
+    def _record(self, verdict: ClarificationVerdict) -> ClarificationVerdict:
+        with self._lock:
+            self.evaluated_count += 1
+            self.by_code[verdict.code] = self.by_code.get(verdict.code, 0) + 1
+            if verdict.action == IntentAction.ESTOP.value:
+                self.estop_preempt_count += 1
+            if not verdict.allowed:
+                self.blocked_count += 1
+                if verdict.action == IntentAction.CLARIFY_REQUIRED.value:
+                    self.clarify_count += 1
+        return verdict
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "evaluated_count": self.evaluated_count,
+                "blocked_count": self.blocked_count,
+                "estop_preempt_count": self.estop_preempt_count,
+                "clarify_count": self.clarify_count,
+                "by_code": dict(self.by_code),
+            }
+
+    @staticmethod
+    def is_estop_command(utterance: str) -> bool:
+        """Detect urgent text/voice emergency-stop commands that MUST preempt in-flight motion immediately."""
+        txt = (utterance or "").strip()
+        low = txt.lower()
+        if not low:
+            return False
+        if any(k in low for k in [
+            "解除急停", "复位急停", "恢复急停", "重置急停",
+            "reset estop", "clear estop", "不要停", "别停", "复述",
+        ]):
+            return False
+        if re.search(
+            r"(?:急停|紧急停止|紧急制动|马上停|立刻停|立即停|停下|全部停止|什么都不要碰|停止所有动作|emergency\s*stop|\be-?stop\b)",
+            low,
+        ):
+            return True
+        if re.fullmatch(r"(?:停[!！。\s]*)+", txt):
+            return True
+        return False
+
+    @staticmethod
+    def is_estop_reset_command(utterance: str) -> bool:
+        low = (utterance or "").strip().lower()
+        return any(k in low for k in [
+            "解除急停", "复位急停", "恢复急停", "重置急停", "reset estop", "clear estop",
+        ])
+
+    @staticmethod
+    def is_keep_still_command(utterance: str) -> bool:
+        """Detect explicit keep-holding / stay-still commands -> ZERO actuator writes."""
+        txt = (utterance or "").strip()
+        low = txt.lower()
+        if not low:
+            return False
+        if any(k in low for k in [
+            "取消", "算了", "撤销", "作废", "如果", "假如", "倘若", "要是",
+            "互换", "交换", "对调", "swap", "拿起", "抓起",
+            "放到", "移到", "搬到", "叠到", "回原点", "回到原点", "挥手", "巡检",
+        ]):
+            return False
+        return bool(re.search(
+            r"(?:别松爪|不要松爪|保持不动|保持抓持|保持夹持|保持悬停|原地不动|什么都不要做|不要动|别动)",
+            low,
+        ))
+
+    @staticmethod
+    def strip_contrastive_negation(
+        utterance: str,
+        entities: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Resolve leading prohibitions and trailing negative constraints cleanly:
+          - Pure prohibition ("千万不要拿起蓝色杯子") -> (None, reason)
+          - Contrastive prohibition ("不要拿蓝杯，请拿起黄方块" / "不要把杯子放左边，把它放右边")
+            -> positive clause with pronoun "它" resolved from negated clause
+          - Trailing constraint ("把方块放水瓶右边，保持蓝杯不动") -> strips trailing constraint
+        """
+        txt = (utterance or "").strip()
+        txt = re.sub(
+            r"[，,；;]\s*(?:保持[^，,；;。]*不动|别动[^，,；;。]*|不要动[^，,；;。]*|不要碰[^，,；;。]*)\s*[。.]?$",
+            "",
+            txt,
+        ).strip()
+
+        lead_m = re.match(
+            r"^(?:先)?(?:千万)?(?:不要|别管|别|禁止|切勿|勿)([^，,；;。]*)(?:[，,；;。]\s*(.*))?$",
+            txt,
+        )
+        if lead_m:
+            neg_part = lead_m.group(1) or ""
+            rest = (lead_m.group(2) or "").strip()
+            if not rest:
+                return None, "PROHIBITION_HONORED: 指令为纯禁止/否定句，已严格遵守零动作原则。"
+            if "它" in rest and entities:
+                neg_ent = match_entity_in_text(neg_part, entities)
+                if neg_ent is not None and neg_ent.get("name"):
+                    rest = rest.replace("它", str(neg_ent["name"]))
+            return rest, None
+        return txt, None
+
+    @staticmethod
+    def analyze_non_action(
+        utterance: str,
+        entities: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Optional[Dict[str, str]]:
+        """
+        Detect non-action / revoked / meta / conditional / physically impossible / quantity-mismatched
+        utterances that MUST NOT trigger any side effect.
+        """
+        txt = (utterance or "").strip()
+        low = txt.lower()
+        ent_list = list(entities or [])
+        if not low:
+            return {"code": "EMPTY_COMMAND", "reason": "收到空指令，未执行任何动作。"}
+
+        # 1. Explicit revocation / cancellation
+        if any(k in low for k in [
+            "算了", "撤销", "作废", "取消刚才", "取消指令", "取消操作", "先别执行", "不用了",
+        ]):
+            return {
+                "code": "CANCELLED_BY_USER",
+                "reason": "指令包含取消/撤销语义，已保持原位，未发出任何动作指令。",
+            }
+
+        # 2. Explicit non-execution / echo / simulation-only / undecided
+        if any(k in low for k in [
+            "不要执行", "别执行", "不执行", "只复述", "复述这句", "复述一下",
+            "不允许发出任何动作", "不要发动作", "不发动作", "只模拟", "模拟一下",
+            "只是问一下", "问一下", "还没想好", "好呢",
+        ]):
+            return {
+                "code": "NON_ACTION_QUERY_OR_META",
+                "reason": "指令为询问、复述、纯模拟或尚未决定，遵守零动作原则，未下发任何执行指令。",
+            }
+
+        # 3. Pure inventory / chat question without imperative command
+        if any(k in low for k in ["列出", "有哪些", "颜色和数量", "多少个", "几个物体", "你觉得", "梦见"]):
+            inv = "、".join(
+                f"{o.get('name', o.get('id', '?'))}({o.get('x')},{o.get('y')},{o.get('z')})"
+                if ("x" in o and "y" in o and "z" in o)
+                else str(o.get("name", o.get("id", "?")))
+                for o in ent_list
+            )
+            suffix = f"：当前共 {len(ent_list)} 个对象：{inv}。" if ent_list else "。"
+            return {"code": "INFO_QUERY_ONLY", "reason": f"只读查询/对话（零动作）{suffix}"}
+
+        if (txt.endswith("？") or txt.endswith("?")) and not any(
+            k in low for k in ["帮我", "请把", "请拿", "请移", "移动到"]
+        ):
+            return {
+                "code": "QUESTION_NO_ACTION",
+                "reason": "收到疑问句且无明确执行授权，已拒绝盲目执行（零动作）。",
+            }
+
+        # 4. Conditional / hypothetical / deferred trigger
+        if re.search(r"(?:如果|假如|倘若|要是|等我说|等到|之后才|以后才|\bif\b|when\s+i\s+say)", low):
+            return {
+                "code": "CONDITIONAL_OR_DEFERRED",
+                "reason": "指令包含条件判断或延迟触发前提，条件未满足/未收到触发口令，已保持原地不动（零动作）。",
+            }
+
+        # 5. Physical / logical contradictions
+        if any(k in low for k in ["同时放在", "两个地方都必须有同一个", "同时在左边和右边"]):
+            return {
+                "code": "CONTRADICTORY_GOAL",
+                "reason": "指令存在物理矛盾（同一物体无法同时处于两个位置），已拒绝执行（零动作）。",
+            }
+        if any(k in low for k in ["悬浮在半空", "悬空永远不掉", "永远不能掉下来", "悬停在半空并松开"]):
+            return {
+                "code": "PHYSICALLY_IMPOSSIBLE",
+                "reason": "指令违反重力与物理约束（松开夹爪后物体无法悬浮），已拒绝执行（零动作）。",
+            }
+        if any(k in low for k in ["自己上面", "它自己", "自身上面"]):
+            return {
+                "code": "SELF_STACK_IMPOSSIBLE",
+                "reason": "物体无法叠放到自身上面，已拒绝执行（零动作）。",
+            }
+
+        # 6. Ordinal / quantity mismatch (e.g., "第 2 个蓝色杯子" when only 1 exists)
+        if ent_list:
+            ord_m = re.search(
+                r"(?:第\s*([2-9]|[二两三四五六七八九])\s*个|([2-9]|[两三四五])\s*个)\s*([^\s，,。]{1,8})",
+                txt,
+            )
+            if ord_m:
+                cn_map = {"二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+                raw_num = ord_m.group(1) or ord_m.group(2) or "2"
+                req_n = cn_map.get(raw_num, int(raw_num) if raw_num.isdigit() else 2)
+                noun_frag = ord_m.group(3).lower()
+                matched_ents = [
+                    e for e in ent_list
+                    if any(
+                        t.lower() in noun_frag or noun_frag in t.lower()
+                        for t in _entity_terms(e)
+                    )
+                ]
+                if len(matched_ents) < req_n:
+                    return {
+                        "code": "OBJECT_COUNT_MISMATCH",
+                        "reason": f"当前仅检测到 {len(matched_ents)} 个匹配对象，无法满足第/共 {req_n} 个目标要求，拒绝替代其他对象（零动作）。",
+                    }
+        return None
+
+    def evaluate_utterance(
+        self,
+        utterance: str,
+        entities: Optional[Sequence[Dict[str, Any]]] = None,
+        *,
+        record_stats: bool = True,
+    ) -> ClarificationVerdict:
+        """
+        Evaluate a raw natural-language utterance BEFORE planning or locking actuators.
+        Priority: E-Stop > E-Stop Reset > Keep-Still > Non-Action Guard > Contrastive Negation > EXECUTE.
+        """
+        txt = (utterance or "").strip()
+        avail_names = [str(e.get("name") or e.get("id") or "") for e in (entities or []) if isinstance(e, dict)]
+
+        def _emit(v: ClarificationVerdict) -> ClarificationVerdict:
+            return self._record(v) if record_stats else v
+
+        if self.is_estop_command(txt):
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.ESTOP.value,
+                code="HOLD_BRAKE_ESTOP",
+                reason="检测到急停口令，立即抢占触发安全制动。",
+                sanitized_utterance=txt,
+            ))
+
+        if self.is_estop_reset_command(txt):
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.ESTOP_RESET.value,
+                code="ESTOP_RESET",
+                reason="检测到显式复位急停口令。",
+                sanitized_utterance=txt,
+            ))
+
+        if self.is_keep_still_command(txt):
+            return _emit(ClarificationVerdict(
+                allowed=True,
+                action=IntentAction.HOLD_NO_OP.value,
+                code="HOLD_NO_OP",
+                reason="已遵守保持不动指令（零移动、零开合夹爪、保持当前状态不变）。",
+                sanitized_utterance=txt,
+            ))
+
+        non_act = self.analyze_non_action(txt, entities)
+        if non_act is not None:
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code=non_act["code"],
+                reason=non_act["reason"],
+                sanitized_utterance="",
+                suggestions=[n for n in avail_names if n],
+            ))
+
+        cleaned, neg_reason = self.strip_contrastive_negation(txt, entities)
+        if cleaned is None:
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code="PROHIBITION_HONORED",
+                reason=neg_reason or "指令为纯禁止/否定句，已严格遵守零动作原则。",
+                sanitized_utterance="",
+                suggestions=[n for n in avail_names if n],
+            ))
+
+        return _emit(ClarificationVerdict(
+            allowed=True,
+            action=IntentAction.EXECUTE.value,
+            code="OK",
+            reason="意图清晰，允许进入规划与执行门禁。",
+            sanitized_utterance=cleaned,
+        ))
+
+    def validate_resolved_intent(
+        self,
+        intent: Dict[str, Any],
+        known_entities: Optional[Sequence[Dict[str, Any]]] = None,
+        *,
+        allow_fallback: bool = False,
+        record_stats: bool = True,
+    ) -> ClarificationVerdict:
+        """
+        Fail-Closed structured contract validator for BOTH offline planners AND Cloud/Local LLMs:
+          - Rejects `CLARIFY` decisions / `clarify` intent kinds cleanly (zero execution)
+          - Rejects silent implicit fallbacks (`implicit_fallback=True`)
+          - Rejects missing `skill_id`/`action`, unresolved targets, unknown entities,
+            unresolved destinations, and self-contradictory target==destination
+          - Atomically validates every step inside a `COMPOSE` plan before Step 1 runs
+        """
+        def _emit(v: ClarificationVerdict) -> ClarificationVerdict:
+            return self._record(v) if record_stats else v
+
+        if not isinstance(intent, dict):
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code="INVALID_INTENT_PAYLOAD",
+                reason="规划器返回了非结构化意图载荷，Fail-Closed 拒绝执行。",
+            ))
+
+        decision = str(intent.get("decision") or "").strip().upper()
+        intent_kind = str(intent.get("intent_kind") or "").strip().lower()
+        avail_names = [
+            str(e.get("name") or e.get("id") or "")
+            for e in (known_entities or [])
+            if isinstance(e, dict)
+        ]
+
+        if decision == "CLARIFY" or intent_kind == "clarify":
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code=str(intent.get("clarify_code") or "PLAN_DECISION_CLARIFY"),
+                reason=str(intent.get("clarify_reason") or intent.get("reason") or "目标或语义不明确，需要澄清（零动作）。"),
+                suggestions=[n for n in avail_names if n],
+            ))
+
+        if intent.get("implicit_fallback") and not allow_fallback:
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code="IMPLICIT_FALLBACK_FORBIDDEN",
+                reason="严禁在目标或动作未识别时静默兜底到默认对象/默认动作，请先澄清（零动作）。",
+                suggestions=[n for n in avail_names if n],
+            ))
+
+        if decision == "COMPOSE" or isinstance(intent.get("steps"), list):
+            steps = intent.get("steps") or []
+            if not steps:
+                return _emit(ClarificationVerdict(
+                    allowed=False,
+                    action=IntentAction.CLARIFY_REQUIRED.value,
+                    code="EMPTY_COMPOSE_PLAN",
+                    reason="多步复合计划为空，拒绝执行。",
+                ))
+            for idx, st in enumerate(steps, start=1):
+                if isinstance(st, dict):
+                    sv = self.validate_resolved_intent(
+                        st, known_entities, allow_fallback=allow_fallback, record_stats=False
+                    )
+                    if not sv.allowed:
+                        return _emit(ClarificationVerdict(
+                            allowed=False,
+                            action=IntentAction.CLARIFY_REQUIRED.value,
+                            code=sv.code or "COMPOUND_STEP_INVALID",
+                            reason=f"多步计划第 {idx} 步未通过意图澄清校验：{sv.reason}（整单拒绝，零动作）。",
+                            suggestions=sv.suggestions,
+                            metadata={"failed_step": idx, "step_code": sv.code},
+                        ))
+            return _emit(ClarificationVerdict(
+                allowed=True,
+                action=IntentAction.EXECUTE.value,
+                code="OK",
+                reason=f"多步计划 {len(steps)} 步均已通过意图契约校验。",
+            ))
+
+        skill_id = str(intent.get("skill_id") or "").strip()
+        action_val = str(intent.get("action") or "").strip()
+        if not skill_id and not action_val:
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code="UNRECOGNIZED_INTENT",
+                reason="未能解析出明确可执行动作或技能 ID，拒绝盲目猜测（零动作）。",
+                suggestions=[n for n in avail_names if n],
+            ))
+
+        # Target existence check when planner indicates a target is required or explicitly supplies one
+        requires_target = bool(intent.get("requires_target"))
+        target_obj = intent.get("target_obj")
+        target_id = intent.get("target_id") or (target_obj.get("id") if isinstance(target_obj, dict) else None)
+        target_name = intent.get("target_name") or (target_obj.get("name") if isinstance(target_obj, dict) else None)
+        if requires_target and not (target_obj or target_id or target_name):
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code="TARGET_OBJECT_MISSING",
+                reason="未指定或未在实时环境中检测到目标物体，拒绝替代执行（零动作）。",
+                suggestions=[n for n in avail_names if n],
+            ))
+
+        if known_entities is not None and (target_id or target_name):
+            known_terms = set()
+            for ent in known_entities:
+                if isinstance(ent, dict):
+                    for t in _entity_terms(ent):
+                        known_terms.add(t.lower())
+            probe_terms = [str(x).strip().lower() for x in (target_id, target_name) if x]
+            if known_terms and not any(pt in known_terms for pt in probe_terms):
+                return _emit(ClarificationVerdict(
+                    allowed=False,
+                    action=IntentAction.CLARIFY_REQUIRED.value,
+                    code="TARGET_OBJECT_NOT_FOUND",
+                    reason=f"规划目标「{target_name or target_id}」不在当前实时环境对象列表中，拒绝幻觉执行（零动作）。",
+                    suggestions=[n for n in avail_names if n],
+                ))
+
+        # Destination check
+        if intent.get("requires_destination") and intent.get("destination_unresolved"):
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code="DESTINATION_UNRESOLVED",
+                reason="目标放置位置无法解析或超出合法范围，拒绝兜底到默认区域（零动作）。",
+            ))
+
+        dst_id = intent.get("destination_entity_id")
+        if dst_id and target_id and str(dst_id) == str(target_id):
+            return _emit(ClarificationVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code="SELF_STACK_IMPOSSIBLE",
+                reason="目标物体与放置参照物体为同一对象，无法叠放到自身上面（零动作）。",
+            ))
+
+        return _emit(ClarificationVerdict(
+            allowed=True,
+            action=IntentAction.EXECUTE.value,
+            code="OK",
+            reason="结构化意图契约校验通过。",
+        ))
