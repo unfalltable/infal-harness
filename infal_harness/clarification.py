@@ -621,6 +621,14 @@ class IntentClarificationGate:
                 }
                 if len(distinct_ids) == 1:
                     unique_target = matched_target
+                else:
+                    return _emit(ClarificationVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="AMBIGUOUS_TARGET_ENTITY",
+                        reason=f"规划目标「{target_name or target_id}」同时匹配到 {len(distinct_ids)} 个不同实体，存在指代歧义，拒绝猜测执行（零动作）。",
+                        suggestions=[str(e.get("name") or e.get("id") or "") for e in target_matches if isinstance(e, dict)],
+                    ))
 
         # Destination check
         if intent.get("requires_destination") and intent.get("destination_unresolved"):
@@ -661,6 +669,27 @@ class IntentClarificationGate:
                 }
                 if len(distinct_dst_ids) == 1:
                     unique_dst = dst_matches[0]
+                else:
+                    return _emit(ClarificationVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="AMBIGUOUS_DESTINATION_ENTITY",
+                        reason=f"目的地参照「{dst_name or dst_id}」同时匹配到 {len(distinct_dst_ids)} 个不同实体，存在指代歧义，拒绝猜测执行（零动作）。",
+                        suggestions=[str(e.get("name") or e.get("id") or "") for e in dst_matches if isinstance(e, dict)],
+                    ))
+            elif dst_id and dst_name:
+                # Both destination id and name/alias were provided, yet no single entity satisfies both.
+                # If either refers to a known entity, the reference is internally contradictory -> Fail-Closed!
+                id_only = _resolve_entity_matches(dst_id, None, known_entities)
+                name_only = _resolve_entity_matches(None, dst_name, known_entities)
+                if id_only or name_only:
+                    return _emit(ClarificationVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="DESTINATION_ENTITY_MISMATCH",
+                        reason=f"目的地标识「{dst_id}」与目的地名称/别名「{dst_name}」不匹配同一已知实体，存在指向矛盾，拒绝盲目执行（零动作）。",
+                        suggestions=[n for n in avail_names if n],
+                    ))
 
         if (dst_id or dst_name) and (target_id or target_name):
             canon_target = _canonical_entity_key(unique_target, target_id, target_name)

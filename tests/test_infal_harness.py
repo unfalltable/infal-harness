@@ -1093,6 +1093,72 @@ def main() -> int:
             return "规范实体ID(大小写+别名)自指冲突全拦 + 跨重置代次同秒复现事件/空重置 Fail-Closed + 多流并发事件按全局序号全量归因"
         run_test("H23", "规范实体自指判重 + 跨重置代次门禁 + 多流并发事件全量归因回归", h23)
 
+        # H24: c14a Boundary Regressions (Destination ID/Alias Mismatch, Shared Ambiguous Alias, Float Seq Order, Concurrent E-Stop+Reset Events)
+        def h24():
+            from infal_harness import IntentClarificationGate
+            gate = IntentClarificationGate()
+            ents = [
+                {"id": "id-a", "name": "实体甲", "aliases": ["甲方", "共享别名"]},
+                {"id": "id-b", "name": "实体乙", "aliases": ["乙方", "共享别名"]},
+            ]
+            pipe = ExecutionGuardPipeline(max_retries=0, intent_gate=gate)
+            calls = {"n": 0}
+            def runner(_ctx):
+                calls["n"] += 1
+                return {"ok": True}
+
+            # P2: Destination id points to id-b while destination_name points to 甲方 (id-a) -> MUST reject!
+            r_mis = pipe.execute_guarded(
+                {}, runner,
+                resolved_intent={"skill_id": "s1", "requires_target": True, "target_id": "id-a", "destination_entity_id": "id-b", "destination_name": "甲方"},
+                known_entities=ents,
+            )
+            assert r_mis["ok"] is False and r_mis["error_code"] == "DESTINATION_ENTITY_MISMATCH" and calls["n"] == 0, f"mismatched dest leaked: {r_mis}"
+
+            # P3: Target alias matches BOTH id-a and id-b (ambiguous) -> MUST reject!
+            r_amb = pipe.execute_guarded(
+                {}, runner,
+                resolved_intent={"skill_id": "s1", "requires_target": True, "target_name": "共享别名", "destination_entity_id": "id-a"},
+                known_entities=ents,
+            )
+            assert r_amb["ok"] is False and r_amb["error_code"] == "AMBIGUOUS_TARGET_ENTITY" and calls["n"] == 0, f"ambiguous target leaked: {r_amb}"
+
+            # Control: shared alias disambiguated by explicit target_id="id-a" -> destination="id-b" MUST still pass!
+            r_dis = pipe.execute_guarded(
+                {}, runner,
+                resolved_intent={"skill_id": "s1", "requires_target": True, "target_id": "id-a", "target_name": "共享别名", "destination_entity_id": "id-b"},
+                known_entities=ents,
+            )
+            assert r_dis["ok"] is True and calls["n"] == 1, f"disambiguated shared alias blocked: {r_dis}"
+
+            # P1: Float sequence numbers 1.9 and 1.1 MUST sort 1.1 before 1.9!
+            f_idx = {"k": 0}
+            def snap_float_seq():
+                f_idx["k"] += 1
+                if f_idx["k"] <= 2:
+                    return {"epoch": 1, "estop": False, "incidents": [], "fault_events": []}
+                return {
+                    "epoch": 1,
+                    "estop": False,
+                    "incidents": [{"seq": 1.9, "reason": "EVT_1_9"}],
+                    "fault_events": [{"seq": 1.1, "reason": "EVT_1_1"}],
+                }
+            r_flt = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_float_seq)
+            assert r_flt["ok"] is False and r_flt["error"].index("EVT_1_1") < r_flt["error"].index("EVT_1_9"), f"float seq sort wrong: {r_flt['error']}"
+
+            # P4: Concurrent E-stop + epoch reset + new events MUST return ABORT_ESTOP_ACTIVE AND preserve new_incidents + reasons!
+            c_idx = {"k": 0}
+            def snap_estop_reset_evts():
+                c_idx["k"] += 1
+                if c_idx["k"] <= 2:
+                    return {"epoch": 1, "estop": False, "incidents": []}
+                return {"epoch": 2, "estop": True, "incidents": [{"seq": 5, "reason": "CONCURRENT_DROP_REASON"}]}
+            r_con = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_estop_reset_evts)
+            assert r_con["ok"] is False and r_con["error_code"] == "ABORT_ESTOP_ACTIVE" and "CONCURRENT_DROP_REASON" in r_con["error"], f"concurrent estop dropped event reason: {r_con}"
+            assert len(r_con.get("new_incidents") or []) == 1 and r_con.get("epoch_changed") is True, f"concurrent estop missing new_incidents/epoch: {r_con}"
+            return "目的地 ID/别名错配硬拒 + 共享模糊别名歧义硬拒 + 浮点 seq 精确排序 + 急停并发重置完整保留异常事件与原因"
+        run_test("H24", "目的地错配/共享别名歧义拦截 + 浮点序号排序 + 急停并发事件留痕回归", h24)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:

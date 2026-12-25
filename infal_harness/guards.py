@@ -21,6 +21,7 @@ Decouples the universal lifecycle safety harness from domain-specific rules:
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import threading
 import time
@@ -77,12 +78,29 @@ def _format_incident_reason(evt: Any) -> str:
     return "UNEXPECTED_CRITICAL_INCIDENT"
 
 
-def _incident_sort_key(idx: int, evt: Any) -> Tuple[int, int, int]:
+def _incident_sort_key(idx: int, evt: Any) -> Tuple[int, Union[int, float], int]:
     if isinstance(evt, dict):
         seq = evt.get("seq")
-        if isinstance(seq, (int, float)) and not isinstance(seq, bool):
-            return (0, int(seq), idx)
+        if isinstance(seq, (int, float)) and not isinstance(seq, bool) and math.isfinite(seq):
+            return (0, seq, idx)
     return (1, idx, idx)
+
+
+def _collect_ordered_incidents(
+    new_incidents: Sequence[Tuple[str, Any]],
+) -> Tuple[List[Any], List[str]]:
+    ordered = sorted(
+        enumerate(new_incidents),
+        key=lambda pair: _incident_sort_key(pair[0], pair[1][1]),
+    )
+    reasons: List[str] = []
+    raw_evts: List[Any] = []
+    for _, (_, evt) in ordered:
+        raw_evts.append(evt)
+        r_txt = _format_incident_reason(evt)
+        if r_txt not in reasons:
+            reasons.append(r_txt)
+    return raw_evts, reasons
 
 
 def _canonical_event_key(evt: Any) -> str:
@@ -501,9 +519,17 @@ class ExecutionGuardPipeline:
             else:
                 new_incidents = _detect_new_incidents(pre_incidents, post_incidents)
 
+            raw_evts, incident_reasons = _collect_ordered_incidents(new_incidents) if new_incidents else ([], [])
+
             if post_cancelled or post_estop:
                 orig_err = str(last_exec.get("error") or last_exec.get("stdout") or "").strip()
-                msg = "ABORT_ESTOP_ACTIVE: 执行期间触发急停锁存或强制抢占取消，已中止后续动作并拒绝上报成功！"
+                extra_parts: List[str] = []
+                if incident_reasons:
+                    extra_parts.append(f"并发异常事件 ({' | '.join(incident_reasons)})")
+                if epoch_changed:
+                    extra_parts.append(f"系统重置 epoch {pre_epoch}→{post_epoch}")
+                suffix = f"（{'；'.join(extra_parts)}）" if extra_parts else ""
+                msg = f"ABORT_ESTOP_ACTIVE: 执行期间触发急停锁存或强制抢占取消{suffix}，已中止后续动作并拒绝上报成功！"
                 if orig_err:
                     msg = f"{msg}\n{orig_err}"
                 stages.append({
@@ -513,7 +539,7 @@ class ExecutionGuardPipeline:
                     "code": "ABORT_ESTOP_ACTIVE",
                     "detail": msg,
                 })
-                return {
+                res_estop: Dict[str, Any] = {
                     "ok": False,
                     "blocked": True,
                     "runtime_estop_triggered": True,
@@ -523,20 +549,14 @@ class ExecutionGuardPipeline:
                     "retries": retries_done,
                     "execution": last_exec,
                 }
+                if raw_evts:
+                    res_estop["new_incidents"] = raw_evts
+                if epoch_changed:
+                    res_estop["epoch_changed"] = True
+                return res_estop
 
             if new_incidents:
-                ordered = sorted(
-                    enumerate(new_incidents),
-                    key=lambda pair: _incident_sort_key(pair[0], pair[1][1]),
-                )
-                reasons: List[str] = []
-                raw_evts: List[Any] = []
-                for _, (_, evt) in ordered:
-                    raw_evts.append(evt)
-                    r_txt = _format_incident_reason(evt)
-                    if r_txt not in reasons:
-                        reasons.append(r_txt)
-                joined_reasons = " | ".join(reasons) if reasons else "UNEXPECTED_CRITICAL_INCIDENT"
+                joined_reasons = " | ".join(incident_reasons) if incident_reasons else "UNEXPECTED_CRITICAL_INCIDENT"
                 epoch_note = (
                     f"；且执行期间系统发生重置 epoch {pre_epoch}→{post_epoch}"
                     if epoch_changed
