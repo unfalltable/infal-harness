@@ -1022,6 +1022,77 @@ def main() -> int:
             return "11 项严苛边界全通：空实体/ID冲突/非对象载荷/单步保静/二检与重试前急停/多模式不遮蔽/滚动事件窗精确归因"
         run_test("H22", "11 项高危边界门禁回归（契约严格校验 + 二次急停复检 + 分流滚动事件精准归因）", h22)
 
+        # H23: f353 Canonical Entity Self-Target Conflict + Mid-Flight Epoch Reset + Multi-Stream Incident Aggregation
+        def h23():
+            from infal_harness import IntentClarificationGate
+            gate = IntentClarificationGate()
+            ents = [
+                {"id": "id-a", "name": "实体甲", "aliases": ["甲方"]},
+                {"id": "id-b", "name": "实体乙", "aliases": ["乙方"]},
+            ]
+            pipe = ExecutionGuardPipeline(max_retries=0, intent_gate=gate)
+            calls = {"n": 0}
+            def runner(_ctx):
+                calls["n"] += 1
+                return {"ok": True}
+
+            # 1) Canonical self-target checks: exact ID, uppercase ID-A, unique alias 甲方, and reverse destination alias!
+            for bad_intent in [
+                {"skill_id": "s1", "requires_target": True, "target_id": "id-a", "destination_entity_id": "id-a"},
+                {"skill_id": "s1", "requires_target": True, "target_id": "ID-A", "destination_entity_id": "id-a"},
+                {"skill_id": "s1", "requires_target": True, "target_name": "甲方", "destination_entity_id": "id-a"},
+                {"skill_id": "s1", "requires_target": True, "target_id": "id-a", "destination_entity_id": "ID-A"},
+                {"skill_id": "s1", "requires_target": True, "target_id": "id-a", "destination_name": "甲方"},
+            ]:
+                r = pipe.execute_guarded({}, runner, resolved_intent=bad_intent, known_entities=ents)
+                assert r["ok"] is False and r["blocked"] is True and r["error_code"] == "SELF_TARGET_CONFLICT" and calls["n"] == 0, f"self-target leaked: {bad_intent} -> {r}"
+
+            # 2) Distinct canonical entities MUST still be allowed across case & aliases!
+            for ok_intent in [
+                {"skill_id": "s1", "requires_target": True, "target_id": "id-a", "destination_entity_id": "id-b"},
+                {"skill_id": "s1", "requires_target": True, "target_id": "ID-A", "destination_entity_id": "id-b"},
+                {"skill_id": "s1", "requires_target": True, "target_name": "甲方", "destination_entity_id": "id-b"},
+            ]:
+                before = calls["n"]
+                r = pipe.execute_guarded({}, runner, resolved_intent=ok_intent, known_entities=ents)
+                assert r["ok"] is True and calls["n"] == before + 1, f"distinct entity wrongly blocked: {ok_intent} -> {r}"
+
+            # 3) Mid-flight epoch reset with identical same-second event MUST still fail closed (NEVER masked)!
+            ep_idx = {"k": 0}
+            def snap_reset_same_evt():
+                ep_idx["k"] += 1
+                if ep_idx["k"] <= 2:
+                    return {"epoch": 1, "estop": False, "incidents": [{"seq": 1, "time": "12:00:00", "reason": "IDENTICAL_BREACH"}]}
+                return {"epoch": 2, "estop": False, "incidents": [{"seq": 1, "time": "12:00:00", "reason": "IDENTICAL_BREACH"}]}
+            r_ep = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_reset_same_evt)
+            assert r_ep["ok"] is False and r_ep["blocked"] is True and r_ep["error_code"] == "CRITICAL_INCIDENT_DETECTED" and "IDENTICAL_BREACH" in r_ep["error"], f"epoch reset masked incident: {r_ep}"
+
+            # 4) Mid-flight epoch reset with empty post incidents MUST still fail closed with STATE_EPOCH_RESET!
+            ep_empty = {"k": 0}
+            def snap_reset_empty():
+                ep_empty["k"] += 1
+                return {"epoch": 1, "estop": False, "incidents": []} if ep_empty["k"] <= 2 else {"epoch": 2, "estop": False, "incidents": []}
+            r_epe = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_reset_empty)
+            assert r_epe["ok"] is False and r_epe["blocked"] is True and r_epe["error_code"] == "STATE_EPOCH_RESET", f"empty epoch reset allowed: {r_epe}"
+
+            # 5) Simultaneous multi-stream new incidents MUST report BOTH reasons (ordered chronologically by seq)!
+            sim_idx = {"k": 0}
+            def snap_multi():
+                sim_idx["k"] += 1
+                if sim_idx["k"] <= 2:
+                    return {"epoch": 1, "estop": False, "incidents": [], "fault_events": []}
+                return {
+                    "epoch": 1,
+                    "estop": False,
+                    "incidents": [{"seq": 12, "reason": "STREAM_A_LATER_CRASH"}],
+                    "fault_events": [{"seq": 11, "reason": "STREAM_B_EARLIER_DROP"}],
+                }
+            r_multi = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_multi)
+            assert r_multi["ok"] is False and "STREAM_A_LATER_CRASH" in r_multi["error"] and "STREAM_B_EARLIER_DROP" in r_multi["error"], f"multi-stream reason omitted: {r_multi}"
+            assert r_multi["error"].index("STREAM_B_EARLIER_DROP") < r_multi["error"].index("STREAM_A_LATER_CRASH"), f"chronological seq order broken: {r_multi['error']}"
+            return "规范实体ID(大小写+别名)自指冲突全拦 + 跨重置代次同秒复现事件/空重置 Fail-Closed + 多流并发事件按全局序号全量归因"
+        run_test("H23", "规范实体自指判重 + 跨重置代次门禁 + 多流并发事件全量归因回归", h23)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:

@@ -72,6 +72,47 @@ def _entity_terms(entity: Dict[str, Any]) -> List[str]:
     return terms
 
 
+def _resolve_entity_matches(
+    ent_id: Optional[str],
+    ent_name: Optional[str],
+    known_entities: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Resolve candidate entities matching supplied id/name/aliases (case-insensitive)."""
+    id_low = ent_id.lower() if ent_id else None
+    name_low = ent_name.lower() if ent_name else None
+    matches: List[Dict[str, Any]] = []
+    for ent in known_entities:
+        if not isinstance(ent, dict):
+            continue
+        e_id = str(ent.get("id") or "").strip().lower()
+        e_terms = {t.lower() for t in _entity_terms(ent)}
+        id_ok = (id_low is None) or (e_id == id_low) or (id_low in e_terms and not e_id)
+        name_ok = (name_low is None) or (name_low in e_terms)
+        if id_ok and name_ok:
+            matches.append(ent)
+    return matches
+
+
+def _canonical_entity_key(
+    matched_ent: Optional[Dict[str, Any]],
+    raw_id: Optional[str],
+    raw_name: Optional[str],
+) -> Optional[str]:
+    """Return canonical lowercase identity for self-referential conflict checks."""
+    if isinstance(matched_ent, dict):
+        cid = str(matched_ent.get("id") or "").strip().lower()
+        if cid:
+            return cid
+        cname = str(matched_ent.get("name") or "").strip().lower()
+        if cname:
+            return cname
+    if raw_id:
+        return raw_id.strip().lower()
+    if raw_name:
+        return raw_name.strip().lower()
+    return None
+
+
 def match_entity_in_text(
     text: str,
     entities: Optional[Sequence[Dict[str, Any]]],
@@ -558,21 +599,11 @@ class IntentClarificationGate:
                 suggestions=[n for n in avail_names if n],
             ))
 
+        matched_target: Optional[Dict[str, Any]] = None
+        unique_target: Optional[Dict[str, Any]] = None
         if known_entities is not None and (target_id or target_name):
-            tid_low = target_id.lower() if target_id else None
-            tname_low = target_name.lower() if target_name else None
-            matched_ent = None
-            for ent in known_entities:
-                if not isinstance(ent, dict):
-                    continue
-                ent_id = str(ent.get("id") or "").strip().lower()
-                ent_terms = {t.lower() for t in _entity_terms(ent)}
-                id_ok = (tid_low is None) or (ent_id == tid_low) or (tid_low in ent_terms and not ent_id)
-                name_ok = (tname_low is None) or (tname_low in ent_terms)
-                if id_ok and name_ok:
-                    matched_ent = ent
-                    break
-            if matched_ent is None:
+            target_matches = _resolve_entity_matches(target_id, target_name, known_entities)
+            if not target_matches:
                 return _emit(ClarificationVerdict(
                     allowed=False,
                     action=IntentAction.CLARIFY_REQUIRED.value,
@@ -580,6 +611,16 @@ class IntentClarificationGate:
                     reason=f"规划目标「{target_name or target_id}」不在当前实时环境对象列表中或 ID/名称不匹配，拒绝幻觉执行（零动作）。",
                     suggestions=[n for n in avail_names if n],
                 ))
+            matched_target = target_matches[0]
+            if len(target_matches) == 1:
+                unique_target = matched_target
+            else:
+                distinct_ids = {
+                    str(e.get("id") or e.get("name") or "").strip().lower()
+                    for e in target_matches
+                }
+                if len(distinct_ids) == 1:
+                    unique_target = matched_target
 
         # Destination check
         if intent.get("requires_destination") and intent.get("destination_unresolved"):
@@ -590,14 +631,51 @@ class IntentClarificationGate:
                 reason="目标位置或目的地无法解析或超出合法范围，拒绝兜底到默认目标（零动作）。",
             ))
 
-        dst_id = intent.get("destination_entity_id")
-        if dst_id and target_id and str(dst_id) == str(target_id):
-            return _emit(ClarificationVerdict(
-                allowed=False,
-                action=IntentAction.CLARIFY_REQUIRED.value,
-                code=self._self_target_error_code,
-                reason="目标对象与目的地参照对象为同一对象，存在自指冲突（零动作）。",
-            ))
+        dst_obj = intent.get("destination_obj")
+        raw_did = (
+            intent.get("destination_entity_id")
+            if intent.get("destination_entity_id") is not None
+            else (
+                intent.get("destination_id")
+                if intent.get("destination_id") is not None
+                else (dst_obj.get("id") if isinstance(dst_obj, dict) else None)
+            )
+        )
+        raw_dname = (
+            intent.get("destination_name")
+            if intent.get("destination_name") is not None
+            else (dst_obj.get("name") if isinstance(dst_obj, dict) else None)
+        )
+        dst_id = str(raw_did).strip() if raw_did is not None and str(raw_did).strip() else None
+        dst_name = str(raw_dname).strip() if raw_dname is not None and str(raw_dname).strip() else None
+
+        unique_dst: Optional[Dict[str, Any]] = None
+        if known_entities is not None and (dst_id or dst_name):
+            dst_matches = _resolve_entity_matches(dst_id, dst_name, known_entities)
+            if len(dst_matches) == 1:
+                unique_dst = dst_matches[0]
+            elif len(dst_matches) > 1:
+                distinct_dst_ids = {
+                    str(e.get("id") or e.get("name") or "").strip().lower()
+                    for e in dst_matches
+                }
+                if len(distinct_dst_ids) == 1:
+                    unique_dst = dst_matches[0]
+
+        if (dst_id or dst_name) and (target_id or target_name):
+            canon_target = _canonical_entity_key(unique_target, target_id, target_name)
+            canon_dst = _canonical_entity_key(unique_dst, dst_id, dst_name)
+            same_entity = (
+                (unique_target is not None and unique_dst is not None and unique_target is unique_dst)
+                or (bool(canon_target) and bool(canon_dst) and canon_target == canon_dst)
+            )
+            if same_entity:
+                return _emit(ClarificationVerdict(
+                    allowed=False,
+                    action=IntentAction.CLARIFY_REQUIRED.value,
+                    code=self._self_target_error_code,
+                    reason="目标对象与目的地参照对象为同一对象，存在自指冲突（零动作）。",
+                ))
 
         return _emit(ClarificationVerdict(
             allowed=True,

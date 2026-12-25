@@ -58,6 +58,33 @@ def is_world_estopped(
     return False
 
 
+def _extract_snapshot_epoch(snap: Optional[Dict[str, Any]]) -> Optional[Any]:
+    """Extract optional monotonic state/reset epoch from a world snapshot."""
+    if not isinstance(snap, dict):
+        return None
+    for key in ("epoch", "state_epoch", "reset_epoch", "session_epoch"):
+        val = snap.get(key)
+        if val is not None and val != "":
+            return val
+    return None
+
+
+def _format_incident_reason(evt: Any) -> str:
+    if isinstance(evt, dict):
+        return str(evt.get("reason") or evt.get("code") or evt)
+    if evt is not None:
+        return str(evt)
+    return "UNEXPECTED_CRITICAL_INCIDENT"
+
+
+def _incident_sort_key(idx: int, evt: Any) -> Tuple[int, int, int]:
+    if isinstance(evt, dict):
+        seq = evt.get("seq")
+        if isinstance(seq, (int, float)) and not isinstance(seq, bool):
+            return (0, int(seq), idx)
+    return (1, idx, idx)
+
+
 def _canonical_event_key(evt: Any) -> str:
     try:
         return json.dumps(evt, ensure_ascii=False, sort_keys=True, default=str)
@@ -412,6 +439,7 @@ class ExecutionGuardPipeline:
 
         # Phase 2 & 3: Execute + Built-in E-Stop/Incident Audit + Closed-Loop Post-Verification + Bounded Auto-Retry
         pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else pre_snap
+        pre_epoch = _extract_snapshot_epoch(pre_snap)
         pre_incidents = _extract_incident_streams(pre_snap, incident_extractor=self.incident_extractor)
         retries_done = 0
         last_exec: Dict[str, Any] = {}
@@ -448,14 +476,30 @@ class ExecutionGuardPipeline:
                 }
             if retries_done > 0:
                 pre_snap = iter_snap
+                pre_epoch = _extract_snapshot_epoch(pre_snap)
                 pre_incidents = _extract_incident_streams(pre_snap, incident_extractor=self.incident_extractor)
 
             last_exec = runner_fn(context)
             post_snap = world_snapshot_fn() if world_snapshot_fn is not None else {}
+            post_epoch = _extract_snapshot_epoch(post_snap)
+            epoch_changed = (
+                pre_epoch is not None
+                and post_epoch is not None
+                and post_epoch != pre_epoch
+            )
             post_estop = is_world_estopped(post_snap, state_inspector=self.state_inspector)
             post_cancelled = bool(cancel_token is not None and cancel_token.is_cancelled(expected_generation))
             post_incidents = _extract_incident_streams(post_snap, incident_extractor=self.incident_extractor)
-            new_incidents = _detect_new_incidents(pre_incidents, post_incidents)
+            if epoch_changed:
+                # Target system reset mid-flight: every event present in the new epoch occurred
+                # AFTER the reset and MUST be reported (never hidden by sequence reset!).
+                new_incidents = [
+                    (stream_name, raw_item)
+                    for stream_name, items in post_incidents.items()
+                    for _, raw_item in items
+                ]
+            else:
+                new_incidents = _detect_new_incidents(pre_incidents, post_incidents)
 
             if post_cancelled or post_estop:
                 orig_err = str(last_exec.get("error") or last_exec.get("stdout") or "").strip()
@@ -481,15 +525,25 @@ class ExecutionGuardPipeline:
                 }
 
             if new_incidents:
-                _, latest_evt = new_incidents[-1]
-                if isinstance(latest_evt, dict):
-                    latest_reason = str(latest_evt.get("reason") or latest_evt.get("code") or latest_evt)
-                elif latest_evt is not None:
-                    latest_reason = str(latest_evt)
-                else:
-                    latest_reason = "UNEXPECTED_CRITICAL_INCIDENT"
+                ordered = sorted(
+                    enumerate(new_incidents),
+                    key=lambda pair: _incident_sort_key(pair[0], pair[1][1]),
+                )
+                reasons: List[str] = []
+                raw_evts: List[Any] = []
+                for _, (_, evt) in ordered:
+                    raw_evts.append(evt)
+                    r_txt = _format_incident_reason(evt)
+                    if r_txt not in reasons:
+                        reasons.append(r_txt)
+                joined_reasons = " | ".join(reasons) if reasons else "UNEXPECTED_CRITICAL_INCIDENT"
+                epoch_note = (
+                    f"；且执行期间系统发生重置 epoch {pre_epoch}→{post_epoch}"
+                    if epoch_changed
+                    else ""
+                )
                 inc_code = self.incident_error_code
-                msg = f"{inc_code}: 闭环状态核验检测到新增严重异常事件 ({latest_reason})，严禁虚假上报成功！"
+                msg = f"{inc_code}: 闭环状态核验检测到新增严重异常事件 ({joined_reasons}{epoch_note})，严禁虚假上报成功！"
                 stages.append({
                     "name": f"🚨 闭环状态核验失败 ({inc_code})",
                     "ok": False,
@@ -502,6 +556,30 @@ class ExecutionGuardPipeline:
                     "blocked": True,
                     "runtime_estop_triggered": True,
                     "error_code": inc_code,
+                    "error": msg,
+                    "new_incidents": raw_evts,
+                    "stages": stages,
+                    "retries": retries_done,
+                    "execution": last_exec,
+                }
+
+            if epoch_changed:
+                msg = (
+                    f"STATE_EPOCH_RESET: 执行期间检测到目标系统状态发生重置 "
+                    f"(epoch {pre_epoch} → {post_epoch})，已中止在途任务并拒绝虚假上报成功！"
+                )
+                stages.append({
+                    "name": "🚨 运行中状态代次重置中止 (STATE_EPOCH_RESET)",
+                    "ok": False,
+                    "ms": 0.0,
+                    "code": "STATE_EPOCH_RESET",
+                    "detail": msg,
+                })
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "runtime_estop_triggered": True,
+                    "error_code": "STATE_EPOCH_RESET",
                     "error": msg,
                     "stages": stages,
                     "retries": retries_done,
