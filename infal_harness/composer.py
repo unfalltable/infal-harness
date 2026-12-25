@@ -4,14 +4,13 @@ Multi-Step Atomic Plan Composer (`infal_harness.composer`)
 ==========================================================
 
 Implements Task != Skill orchestration:
-  - Composite / multi-step tasks (e.g., "move bottle left, then stack cube on cup", or
-    "swap cup and bottle via temporary empty staging spot") are decomposed into an ordered
-    sequence of parameterized atomic `PlanStep`s instead of minting bespoke composite skills.
+  - Composite / multi-step tasks are decomposed into an ordered sequence of parameterized
+    atomic `PlanStep`s instead of minting bespoke composite skills.
   - Supports **per-step dynamic argument resolution** (`arg_resolver(step, live_world_state)`):
-    even if an object moves between Step 1 and Step 2, Step 2 re-reads Tier 0 live world state
-    to compute fresh runtime coordinates!
-  - Live Vault visibility across steps: if Step 1 distills a missing pure atomic skill
-    (e.g. `skill_pick_and_place`), Step 2..N automatically hit the Vault immediately (`0ms` synthesis).
+    even if live state changes between Step 1 and Step 2, Step 2 re-reads Tier 0 live world
+    state to compute fresh runtime arguments!
+  - Live Vault visibility across steps: if Step 1 distills a missing pure atomic skill,
+    Step 2..N automatically hit the Vault immediately (`0ms` synthesis).
   - Strict Fail-Fast: halts immediately on the first blocked/failed step.
   - Zero Vault Bloat: NEVER writes a bespoke composite skill to the permanent Skill Vault.
 """
@@ -50,9 +49,12 @@ class PlanComposer:
         self,
         memory: Any = None,
         intent_gate: Optional[IntentClarificationGate] = None,
+        *,
+        state_inspector: Optional[Callable[[Optional[Dict[str, Any]]], bool]] = None,
     ) -> None:
         self.memory = memory
         self.intent_gate = intent_gate
+        self.state_inspector = state_inspector
         self.composed_tasks_executed: int = 0
 
     def execute_plan(
@@ -66,6 +68,7 @@ class PlanComposer:
         fail_fast: bool = True,
         cancel_token: Optional[ExecutionCancelToken] = None,
         expected_generation: Optional[int] = None,
+        state_inspector: Optional[Callable[[Optional[Dict[str, Any]]], bool]] = None,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         total = len(steps)
@@ -134,11 +137,12 @@ class PlanComposer:
         any_estop = False
         reused_all = True
 
+        eff_inspector = state_inspector if state_inspector is not None else self.state_inspector
         for idx, step in enumerate(steps, start=1):
             live_state = world_state_provider() if world_state_provider is not None else (
                 self.memory.get_world_state().get("snapshot", {}) if self.memory is not None else {}
             )
-            if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or is_world_estopped(live_state):
+            if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or is_world_estopped(live_state, state_inspector=eff_inspector):
                 all_ok = False
                 any_blocked = True
                 any_estop = True

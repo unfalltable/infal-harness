@@ -1488,6 +1488,15 @@ class InfalHarness:
         max_working_turns: int = 10,
         embed_fn: Optional[Callable[[str], Sequence[float]]] = None,
         clarification_mode: str = "autonomous",
+        *,
+        state_inspector: Optional[Callable[[Optional[Dict[str, Any]]], bool]] = None,
+        incident_extractor: Optional[Callable[[Optional[Dict[str, Any]]], Sequence[Any]]] = None,
+        incident_error_code: str = "CRITICAL_INCIDENT_DETECTED",
+        domain_impossibility_rules: Optional[Sequence[Dict[str, Any]]] = None,
+        extra_keep_still_patterns: Optional[Sequence[str]] = None,
+        extra_keep_still_exclusions: Optional[Sequence[str]] = None,
+        extra_info_query_keywords: Optional[Sequence[str]] = None,
+        self_target_error_code: str = "SELF_TARGET_CONFLICT",
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
@@ -1507,10 +1516,27 @@ class InfalHarness:
         self.constitution = ConstitutionGovernor(
             self.constitution_file, self.profile_file, self.kernel, self.vault, governance=self.governance
         )
-        self.intent_gate = IntentClarificationGate()
+        self.intent_gate = IntentClarificationGate(
+            domain_impossibility_rules=domain_impossibility_rules,
+            extra_keep_still_patterns=extra_keep_still_patterns,
+            extra_keep_still_exclusions=extra_keep_still_exclusions,
+            extra_info_query_keywords=extra_info_query_keywords,
+            self_target_error_code=self_target_error_code,
+        )
         self.distiller = SkillDistiller(self.vault, self.kernel, governance=self.governance)
-        self.composer = PlanComposer(self.memory, intent_gate=self.intent_gate)
-        self.guards = ExecutionGuardPipeline(max_retries=1, governance=self.governance, intent_gate=self.intent_gate)
+        self.composer = PlanComposer(
+            self.memory,
+            intent_gate=self.intent_gate,
+            state_inspector=state_inspector,
+        )
+        self.guards = ExecutionGuardPipeline(
+            max_retries=1,
+            governance=self.governance,
+            intent_gate=self.intent_gate,
+            state_inspector=state_inspector,
+            incident_extractor=incident_extractor,
+            incident_error_code=incident_error_code,
+        )
 
     def stats(self) -> Dict[str, Any]:
         return {

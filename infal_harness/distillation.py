@@ -3,17 +3,17 @@
 Skill Distillation & Anti-Hardcoding Static Auditor (`infal_harness.distillation`)
 ==================================================================================
 
-Enforces two foundational agent/robotics engineering laws:
+Enforces two foundational verifiable-agent engineering laws:
   1. Task != Skill:
        - Only general, reusable, purely parameterized atomic capabilities (`atomic_reusable`)
          are distilled into the permanent Ed25519 Signed Skill Vault.
        - One-off ad-hoc commands (`ephemeral_once`) still run through all 4 Infal safety gates
          (static audit -> `infal check` -> `infal test` -> Ed25519 + 943-LOC TCB) before execution,
          and are then automatically cleaned up without polluting the permanent Skill Vault.
-  2. Zero Hardcoded World/Target Literals in Reusable Skills:
+  2. Zero Hardcoded Target/Entity Literals in Reusable Skills:
        - Strips comments, string literals, and top-level `测试` / `性质` spec blocks (where literal
-         boundary test inputs are valid), then statically rejects hardcoded coordinates or entity
-         literals inside executable methods.
+         boundary test inputs are valid), then statically rejects hardcoded concrete target
+         literals inside executable methods using domain-agnostic or caller-injected presets.
 """
 
 from __future__ import annotations
@@ -106,40 +106,22 @@ def strip_spec_blocks(code_only: str) -> str:
     return "\n".join(exec_lines)
 
 
-# Built-in domain presets for zero-hardcoding static audits
-ROBOTICS_ANTI_HARDCODING_PRESET: Dict[str, Any] = {
-    "trigger_regex": r"\.安全控制夹爪\s*\([^,]+,\s*(?:[5-9]\d|100)\s*\)",
-    "require_proc_args": True,
-    "call_literal_regexes": [
-        (
-            r"\.安全移动到坐标\s*\(\s*[^,]+,\s*(-?\d+)\s*,\s*(-?\d+)\s*,",
-            "严禁在抓取/搬运技能中把桌面坐标 ({0}, {1}) 硬编码进 `安全移动到坐标`！"
-            "所有抓取/放置/暂存目标坐标必须由参数传入；多物体或复合任务请由大脑拆解为多步原子技能组合（COMPOSE）执行！",
-        ),
-    ],
-    "var_literal_regexes": [
-        (
-            r"(?m)^\s*(?:设|可变)\s+(\S*(?:(?:物|放|点|目标|暂存|杯|瓶|块|中心|起|终)\d*[XxYyZz]|(?:obj|pos|pick|place|dst|src|tmp|target)\d*_?[xyzXYZ]))(?:\([^)]+\))?\s+为\s+(-?\d+)\s*$",
-            "严禁在抓取/搬运技能中硬编码物体坐标常量 `{0} = {1}`！"
-            "请提炼为纯参数化原子技能（全部坐标经 `proc.args()` 动态传入），复合任务由上层大脑分步组合调用！",
-        ),
-    ],
-    "forbid_numeric_coord_lists": True,
-}
-
-# General-purpose (non-robotics) agent preset: requires `proc.args()` and blocks hardcoded entity/account/order/URL targets
+# Domain-agnostic default anti-hardcoding preset:
+# requires `proc.args()` and blocks hardcoded concrete entity/target/resource identifier constants.
+# Vertical domains (e.g., robotics, finance, industrial control) supply their own custom preset dict.
 GENERAL_AGENT_ANTI_HARDCODING_PRESET: Dict[str, Any] = {
     "trigger_regex": r"定义方法\s+\S+",
     "require_proc_args": True,
+    "error_prefix": "CONSTITUTION_HARDCODED_LITERAL",
     "call_literal_regexes": [],
     "var_literal_regexes": [
         (
-            r"(?m)^\s*(?:设|可变)\s+(\S*(?:(?:订单|账户|客户|用户|目标|任务|文档|工单|资产)\d*(?:号|ID|Id|id|编号)|(?:order|account|customer|user|target|ticket|doc|task)\d*_?id))(?:\([^)]+\))?\s+为\s+(-?\d+|\"[^\"]+\")\s*$",
+            r"(?m)^\s*(?:设|可变)\s+(\S*(?:(?:实体|目标|资源|记录|条目|任务|节点|对象)\d*(?:号|ID|Id|id|编号)|(?:entity|target|resource|record|item|task|node|key)\d*_?id))(?:\([^)]+\))?\s+为\s+(-?\d+|\"[^\"]+\")\s*$",
             "严禁在通用可复用技能中硬编码具体实体编号常量 `{0} = {1}`！"
             "请通过 `proc.args()` 动态传参，一次性特定任务请标记为 `ephemeral_once`！",
         ),
     ],
-    "forbid_numeric_coord_lists": False,
+    "forbid_numeric_literal_lists": False,
 }
 
 
@@ -149,26 +131,35 @@ def audit_no_hardcoded_literals(
     preset: Optional[Dict[str, Any]] = None,
     trigger_regex: Optional[str] = None,
     require_proc_args: Optional[bool] = None,
+    error_prefix: Optional[str] = None,
     call_literal_regexes: Optional[Sequence[Tuple[str, str]]] = None,
     var_literal_regexes: Optional[Sequence[Tuple[str, str]]] = None,
+    forbid_numeric_literal_lists: Optional[bool] = None,
     forbid_numeric_coord_lists: Optional[bool] = None,
 ) -> List[str]:
     """
     Static parameterization & anti-hardcoding gate for Infal `.infal` skills.
-    Returns a list of error strings prefixed with `CONSTITUTION_HARDCODED_OBJECT_COORDS:` (empty = PASS).
+    Defaults to `GENERAL_AGENT_ANTI_HARDCODING_PRESET`; vertical applications inject their own
+    domain preset without embedding domain rules inside `infal-harness`.
+    Returns a list of error strings prefixed with `error_prefix` (empty = PASS).
     """
-    cfg = dict(ROBOTICS_ANTI_HARDCODING_PRESET if preset is None else preset)
+    cfg = dict(GENERAL_AGENT_ANTI_HARDCODING_PRESET if preset is None else preset)
     if trigger_regex is not None:
         cfg["trigger_regex"] = trigger_regex
     if require_proc_args is not None:
         cfg["require_proc_args"] = require_proc_args
+    if error_prefix is not None:
+        cfg["error_prefix"] = error_prefix
     if call_literal_regexes is not None:
         cfg["call_literal_regexes"] = list(call_literal_regexes)
     if var_literal_regexes is not None:
         cfg["var_literal_regexes"] = list(var_literal_regexes)
-    if forbid_numeric_coord_lists is not None:
-        cfg["forbid_numeric_coord_lists"] = forbid_numeric_coord_lists
+    if forbid_numeric_literal_lists is not None:
+        cfg["forbid_numeric_literal_lists"] = forbid_numeric_literal_lists
+    elif forbid_numeric_coord_lists is not None:
+        cfg["forbid_numeric_literal_lists"] = forbid_numeric_coord_lists
 
+    prefix = str(cfg.get("error_prefix") or "CONSTITUTION_HARDCODED_LITERAL")
     no_comments, code_only = strip_comments_and_strings(source)
     exec_only = strip_spec_blocks(code_only)
     exec_with_strings = strip_spec_blocks(no_comments)
@@ -180,25 +171,26 @@ def audit_no_hardcoded_literals(
     errs: List[str] = []
     if cfg.get("require_proc_args", True) and "proc.args()" not in exec_only:
         errs.append(
-            "CONSTITUTION_HARDCODED_OBJECT_COORDS: 可复用原子技能必须通过 `proc.args()` 接收动态运行时参数，严禁无参硬编码！"
+            f"{prefix}: 可复用原子技能必须通过 `proc.args()` 接收动态运行时参数，严禁无参硬编码！"
         )
 
     for pat, msg_tpl in cfg.get("call_literal_regexes", []):
         m = re.search(pat, exec_only)
         if m:
-            errs.append("CONSTITUTION_HARDCODED_OBJECT_COORDS: " + msg_tpl.format(*m.groups()))
+            errs.append(f"{prefix}: " + msg_tpl.format(*m.groups()))
 
     for pat, msg_tpl in cfg.get("var_literal_regexes", []):
         target_src = exec_with_strings if '\\"' in pat or '"' in pat else exec_only
         m = re.search(pat, target_src)
         if m:
-            errs.append("CONSTITUTION_HARDCODED_OBJECT_COORDS: " + msg_tpl.format(*m.groups()))
+            errs.append(f"{prefix}: " + msg_tpl.format(*m.groups()))
 
-    if cfg.get("forbid_numeric_coord_lists", True):
+    forbid_lists = bool(cfg.get("forbid_numeric_literal_lists", cfg.get("forbid_numeric_coord_lists", False)))
+    if forbid_lists:
         lit_list = re.search(r"\[\s*-?(?:[3-9]\d|\d{3,})\s*,\s*-?(?:[3-9]\d|\d{3,})", exec_only)
         if lit_list:
             errs.append(
-                f"CONSTITUTION_HARDCODED_OBJECT_COORDS: 严禁在技能可执行代码中硬编码坐标数组 `{lit_list.group(0)}...]`！"
+                f"{prefix}: 严禁在技能可执行代码中硬编码数值数组 `{lit_list.group(0)}...]`！"
                 "请改由 `proc.args()` 动态传参！"
             )
 

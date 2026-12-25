@@ -9,14 +9,14 @@ planners nor external Cloud/Local LLMs can silently misroute ambiguous, negated,
 contradictory, or non-existent-target utterances into physical/business side effects:
 
   1. Preemptive E-Stop & Explicit Reset Detection (highest priority, before execution locks)
-  2. Explicit Keep-Still / Hold-No-Op Protection (zero actuator writes)
-  3. Non-Action / Revocation / Meta-Query / Unmet-Conditional / Physical-Contradiction Guard
+  2. Explicit Keep-Still / Hold-No-Op Protection (zero external side effects; domain patterns pluggable)
+  3. Non-Action / Revocation / Meta-Query / Unmet-Conditional / Domain-Impossibility Guard
   4. Prohibition & Contrastive-Negation Resolution ("千万不要..." -> zero action;
-     "不要拿A，请拿B" -> strips negated clause and resolves pronoun "它" cleanly)
+     "不要处理A，请处理B" -> strips negated clause and resolves pronoun "它" cleanly)
   5. Structured Plan / Intent Contract Validator for BOTH offline & LLM JSON outputs:
      - Hard-blocks `decision == "CLARIFY"` / `intent_kind == "clarify"`
      - Hard-blocks implicit fallback guessing (`implicit_fallback=True`)
-     - Hard-blocks missing/unknown target entities and self-contradictory destinations
+     - Hard-blocks missing/unknown target entities and self-referential target conflicts
      - Atomically pre-validates multi-step `COMPOSE` plans before Step 1 runs
 """
 
@@ -98,8 +98,23 @@ class IntentClarificationGate:
     Thread-safe with structured audit counters exposed in `InfalHarness.stats()`.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        domain_impossibility_rules: Optional[Sequence[Dict[str, Any]]] = None,
+        extra_keep_still_patterns: Optional[Sequence[str]] = None,
+        extra_keep_still_exclusions: Optional[Sequence[str]] = None,
+        extra_info_query_keywords: Optional[Sequence[str]] = None,
+        self_target_error_code: str = "SELF_TARGET_CONFLICT",
+    ) -> None:
         self._lock = threading.RLock()
+        self._domain_impossibility_rules: List[Dict[str, Any]] = [
+            dict(r) for r in (domain_impossibility_rules or []) if isinstance(r, dict)
+        ]
+        self._extra_keep_still_patterns: List[str] = [str(p) for p in (extra_keep_still_patterns or []) if p]
+        self._extra_keep_still_exclusions: List[str] = [str(x).lower() for x in (extra_keep_still_exclusions or []) if x]
+        self._extra_info_query_keywords: List[str] = [str(k).lower() for k in (extra_info_query_keywords or []) if k]
+        self._self_target_error_code: str = str(self_target_error_code or "SELF_TARGET_CONFLICT")
         self.evaluated_count: int = 0
         self.blocked_count: int = 0
         self.estop_preempt_count: int = 0
@@ -157,22 +172,34 @@ class IntentClarificationGate:
         ])
 
     @staticmethod
-    def is_keep_still_command(utterance: str) -> bool:
-        """Detect explicit keep-holding / stay-still commands -> ZERO actuator writes."""
+    def is_keep_still_command(
+        utterance: str,
+        *,
+        extra_patterns: Optional[Sequence[str]] = None,
+        extra_exclusions: Optional[Sequence[str]] = None,
+    ) -> bool:
+        """Detect explicit hold-still / no-op commands -> ZERO external side effects."""
         txt = (utterance or "").strip()
         low = txt.lower()
         if not low:
             return False
-        if any(k in low for k in [
+        exclusions = [
             "取消", "算了", "撤销", "作废", "如果", "假如", "倘若", "要是",
-            "互换", "交换", "对调", "swap", "拿起", "抓起",
-            "放到", "移到", "搬到", "叠到", "回原点", "回到原点", "挥手", "巡检",
-        ]):
+            "互换", "交换", "对调", "swap",
+        ]
+        if extra_exclusions:
+            exclusions.extend(str(x).lower() for x in extra_exclusions if x)
+        if any(k in low for k in exclusions):
             return False
-        return bool(re.search(
-            r"(?:别松爪|不要松爪|保持不动|保持抓持|保持夹持|保持悬停|原地不动|什么都不要做|不要动|别动)",
+        if re.search(
+            r"(?:保持不动|原地不动|保持当前状态|什么都不要做|不要动|别动)",
             low,
-        ))
+        ):
+            return True
+        for pat in extra_patterns or ():
+            if pat and re.search(str(pat), low):
+                return True
+        return False
 
     @staticmethod
     def strip_contrastive_negation(
@@ -181,10 +208,10 @@ class IntentClarificationGate:
     ) -> Tuple[Optional[str], Optional[str]]:
         """
         Resolve leading prohibitions and trailing negative constraints cleanly:
-          - Pure prohibition ("千万不要拿起蓝色杯子") -> (None, reason)
-          - Contrastive prohibition ("不要拿蓝杯，请拿起黄方块" / "不要把杯子放左边，把它放右边")
+          - Pure prohibition ("千万不要操作目标A") -> (None, reason)
+          - Contrastive prohibition ("不要操作目标A，请处理目标B" / "不要把目标A移到甲区，把它移到乙区")
             -> positive clause with pronoun "它" resolved from negated clause
-          - Trailing constraint ("把方块放水瓶右边，保持蓝杯不动") -> strips trailing constraint
+          - Trailing constraint ("处理目标B，保持目标A不动") -> strips trailing constraint
         """
         txt = (utterance or "").strip()
         txt = re.sub(
@@ -213,10 +240,14 @@ class IntentClarificationGate:
     def analyze_non_action(
         utterance: str,
         entities: Optional[Sequence[Dict[str, Any]]] = None,
+        *,
+        domain_rules: Optional[Sequence[Dict[str, Any]]] = None,
+        extra_info_query_keywords: Optional[Sequence[str]] = None,
     ) -> Optional[Dict[str, str]]:
         """
-        Detect non-action / revoked / meta / conditional / physically impossible / quantity-mismatched
+        Detect non-action / revoked / meta / conditional / domain-impossible / quantity-mismatched
         utterances that MUST NOT trigger any side effect.
+        Domain-specific impossibility rules are injected via `domain_rules` rather than hardcoded here.
         """
         txt = (utterance or "").strip()
         low = txt.lower()
@@ -230,7 +261,7 @@ class IntentClarificationGate:
         ]):
             return {
                 "code": "CANCELLED_BY_USER",
-                "reason": "指令包含取消/撤销语义，已保持原位，未发出任何动作指令。",
+                "reason": "指令包含取消/撤销语义，已保持当前状态，未发出任何执行指令。",
             }
 
         # 2. Explicit non-execution / echo / simulation-only / undecided
@@ -245,18 +276,20 @@ class IntentClarificationGate:
             }
 
         # 3. Pure inventory / chat question without imperative command
-        if any(k in low for k in ["列出", "有哪些", "颜色和数量", "多少个", "几个物体", "你觉得", "梦见"]):
+        info_kws = ["列出", "有哪些", "多少个", "数量", "你觉得", "梦见"]
+        if extra_info_query_keywords:
+            info_kws.extend(str(k).lower() for k in extra_info_query_keywords if k)
+        if any(k in low for k in info_kws):
             inv = "、".join(
-                f"{o.get('name', o.get('id', '?'))}({o.get('x')},{o.get('y')},{o.get('z')})"
-                if ("x" in o and "y" in o and "z" in o)
-                else str(o.get("name", o.get("id", "?")))
+                str(o.get("name", o.get("id", "?")))
                 for o in ent_list
+                if isinstance(o, dict)
             )
             suffix = f"：当前共 {len(ent_list)} 个对象：{inv}。" if ent_list else "。"
             return {"code": "INFO_QUERY_ONLY", "reason": f"只读查询/对话（零动作）{suffix}"}
 
         if (txt.endswith("？") or txt.endswith("?")) and not any(
-            k in low for k in ["帮我", "请把", "请拿", "请移", "移动到"]
+            k in low for k in ["帮我", "请把", "请执行", "请处理", "请移"]
         ):
             return {
                 "code": "QUESTION_NO_ACTION",
@@ -267,27 +300,28 @@ class IntentClarificationGate:
         if re.search(r"(?:如果|假如|倘若|要是|等我说|等到|之后才|以后才|\bif\b|when\s+i\s+say)", low):
             return {
                 "code": "CONDITIONAL_OR_DEFERRED",
-                "reason": "指令包含条件判断或延迟触发前提，条件未满足/未收到触发口令，已保持原地不动（零动作）。",
+                "reason": "指令包含条件判断或延迟触发前提，条件未满足/未收到触发口令，已保持当前状态（零动作）。",
             }
 
-        # 5. Physical / logical contradictions
-        if any(k in low for k in ["同时放在", "两个地方都必须有同一个", "同时在左边和右边"]):
+        # 5. Generic logical contradictions + caller-injected domain impossibility rules
+        if any(k in low for k in ["同时处于两个", "互相矛盾", "自相矛盾"]):
             return {
                 "code": "CONTRADICTORY_GOAL",
-                "reason": "指令存在物理矛盾（同一物体无法同时处于两个位置），已拒绝执行（零动作）。",
+                "reason": "指令存在逻辑矛盾，已拒绝执行（零动作）。",
             }
-        if any(k in low for k in ["悬浮在半空", "悬空永远不掉", "永远不能掉下来", "悬停在半空并松开"]):
-            return {
-                "code": "PHYSICALLY_IMPOSSIBLE",
-                "reason": "指令违反重力与物理约束（松开夹爪后物体无法悬浮），已拒绝执行（零动作）。",
-            }
-        if any(k in low for k in ["自己上面", "它自己", "自身上面"]):
-            return {
-                "code": "SELF_STACK_IMPOSSIBLE",
-                "reason": "物体无法叠放到自身上面，已拒绝执行（零动作）。",
-            }
+        for rule in domain_rules or ():
+            if not isinstance(rule, dict):
+                continue
+            kws = [str(k).lower() for k in (rule.get("keywords") or []) if k]
+            rgx = str(rule.get("regex") or "").strip()
+            hit = (bool(kws) and any(k in low for k in kws)) or (bool(rgx) and bool(re.search(rgx, low)))
+            if hit:
+                return {
+                    "code": str(rule.get("code") or "DOMAIN_IMPOSSIBLE_GOAL"),
+                    "reason": str(rule.get("reason") or "指令违反领域前置不可行性约束，已拒绝执行（零动作）。"),
+                }
 
-        # 6. Ordinal / quantity mismatch (e.g., "第 2 个蓝色杯子" when only 1 exists)
+        # 6. Ordinal / quantity mismatch (e.g., "第 2 个目标" when only 1 exists)
         if ent_list:
             ord_m = re.search(
                 r"(?:第\s*([2-9]|[二两三四五六七八九])\s*个|([2-9]|[两三四五])\s*个)\s*([^\s，,。]{1,8})",
@@ -347,16 +381,25 @@ class IntentClarificationGate:
                 sanitized_utterance=txt,
             ))
 
-        if self.is_keep_still_command(txt):
+        if self.is_keep_still_command(
+            txt,
+            extra_patterns=self._extra_keep_still_patterns,
+            extra_exclusions=self._extra_keep_still_exclusions,
+        ):
             return _emit(ClarificationVerdict(
                 allowed=True,
                 action=IntentAction.HOLD_NO_OP.value,
                 code="HOLD_NO_OP",
-                reason="已遵守保持不动指令（零移动、零开合夹爪、保持当前状态不变）。",
+                reason="已遵守保持不动指令（零外部动作、保持当前状态不变）。",
                 sanitized_utterance=txt,
             ))
 
-        non_act = self.analyze_non_action(txt, entities)
+        non_act = self.analyze_non_action(
+            txt,
+            entities,
+            domain_rules=self._domain_impossibility_rules,
+            extra_info_query_keywords=self._extra_info_query_keywords,
+        )
         if non_act is not None:
             return _emit(ClarificationVerdict(
                 allowed=False,
@@ -490,7 +533,7 @@ class IntentClarificationGate:
                 allowed=False,
                 action=IntentAction.CLARIFY_REQUIRED.value,
                 code="TARGET_OBJECT_MISSING",
-                reason="未指定或未在实时环境中检测到目标物体，拒绝替代执行（零动作）。",
+                reason="未指定或未在实时环境中检测到目标对象，拒绝替代执行（零动作）。",
                 suggestions=[n for n in avail_names if n],
             ))
 
@@ -516,7 +559,7 @@ class IntentClarificationGate:
                 allowed=False,
                 action=IntentAction.CLARIFY_REQUIRED.value,
                 code="DESTINATION_UNRESOLVED",
-                reason="目标放置位置无法解析或超出合法范围，拒绝兜底到默认区域（零动作）。",
+                reason="目标位置或目的地无法解析或超出合法范围，拒绝兜底到默认目标（零动作）。",
             ))
 
         dst_id = intent.get("destination_entity_id")
@@ -524,8 +567,8 @@ class IntentClarificationGate:
             return _emit(ClarificationVerdict(
                 allowed=False,
                 action=IntentAction.CLARIFY_REQUIRED.value,
-                code="SELF_STACK_IMPOSSIBLE",
-                reason="目标物体与放置参照物体为同一对象，无法叠放到自身上面（零动作）。",
+                code=self._self_target_error_code,
+                reason="目标对象与目的地参照对象为同一对象，存在自指冲突（零动作）。",
             ))
 
         return _emit(ClarificationVerdict(

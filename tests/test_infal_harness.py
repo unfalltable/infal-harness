@@ -329,35 +329,51 @@ def main() -> int:
                 return "坏合并零破坏回滚 + 合法合并过 4道门禁/TCB 12/12，继承复用次数 15 并原子归档 2 个旧碎片技能"
         run_test("H07", "技能生命周期原子合并（失败零破坏回滚 + 成功验签继承复用数并归档旧碎片）", h07)
 
-        # H08: Anti-Hardcoding Static Auditor (Blocks hardcoded coords/vars/arrays, allows specs & parameterized skills)
+        # H08: Anti-Hardcoding Static Auditor (Pluggable custom domain preset + spec-block exemption)
         def h08():
+            custom_preset = {
+                "trigger_regex": r"\.执行受控移动\s*\(",
+                "require_proc_args": True,
+                "error_prefix": "CUSTOM_HARDCODED_TARGET",
+                "call_literal_regexes": [
+                    (
+                        r"\.执行受控移动\s*\(\s*[^,]+,\s*(-?\d+)\s*,\s*(-?\d+)\s*,",
+                        "禁止在受控移动调用中硬编码目标数值 ({0}, {1})",
+                    ),
+                ],
+                "var_literal_regexes": [
+                    (
+                        r"(?m)^\s*(?:设|可变)\s+(\S*(?:目标|点)\d*[XxYyZz])(?:\([^)]+\))?\s+为\s+(-?\d+)\s*$",
+                        "禁止硬编码目标坐标常量 `{0} = {1}`",
+                    ),
+                ],
+                "forbid_numeric_literal_lists": True,
+            }
             bad_var = (
-                '程序：硬编码变量\n定义方法 搬，接收（地址 为 文本），返回 整数\n'
-                '  设 物2X 为 195\n  设 _1 为 机械臂.安全控制夹爪(地址, 95)\n  返回 0\n设 p 为 proc.args()\n'
+                '程序：硬编码变量\n定义方法 动作，接收（地址 为 文本），返回 整数\n'
+                '  设 目标2X 为 195\n  设 _1 为 执行器.执行受控移动(地址, 目标2X, 0, 0)\n  返回 0\n设 p 为 proc.args()\n'
             )
-            bad_move = (
-                '程序：硬编码移动\n定义方法 搬，接收（地址 为 文本），返回 整数\n'
-                '  设 _1 为 机械臂.安全控制夹爪(地址, 95)\n'
-                '  设 _2 为 机械臂.安全移动到坐标(地址, 140, -140, 55, 95, 20)\n  返回 0\n设 p 为 proc.args()\n'
+            bad_call = (
+                '程序：硬编码调用\n定义方法 动作，接收（地址 为 文本），返回 整数\n'
+                '  设 _1 为 执行器.执行受控移动(地址, 140, -140, 55)\n  返回 0\n设 p 为 proc.args()\n'
             )
             bad_arr = (
-                '程序：硬编码数组\n定义方法 搬，接收（地址 为 文本），返回 整数\n'
-                '  设 _1 为 机械臂.安全控制夹爪(地址, 95)\n'
+                '程序：硬编码数组\n定义方法 动作，接收（地址 为 文本），返回 整数\n'
+                '  设 _1 为 执行器.执行受控移动(地址, 0, 0, 0)\n'
                 '  设 点 为 [140, -140, 55]\n  返回 0\n设 p 为 proc.args()\n'
             )
             good_param = (
-                '程序：纯参数化技能\n定义方法 搬，接收（地址 为 文本，物X 为 整数，物Y 为 整数，物Z 为 整数），返回 整数\n'
-                '  设 _1 为 机械臂.安全控制夹爪(地址, 95)\n'
-                '  设 _2 为 机械臂.安全移动到坐标(地址, 物X, 物Y, 物Z, 95, 20)\n  返回 0\n'
-                '测试 合法边界测试\n  设 验 为 机械臂.校验机械臂安全目标(245, 95, 55, 16)\n  断言 验["safe"] 等于 真，说明 "测试允许字面坐标"\n'
+                '程序：纯参数化技能\n定义方法 动作，接收（地址 为 文本，目标X 为 整数，目标Y 为 整数，目标Z 为 整数），返回 整数\n'
+                '  设 _1 为 执行器.执行受控移动(地址, 目标X, 目标Y, 目标Z)\n  返回 0\n'
+                '测试 合法边界测试\n  设 验 为 执行器.校验范围(245, 95, 55)\n  断言 验["safe"] 等于 真，说明 "测试允许字面量"\n'
                 '设 p 为 proc.args()\n'
             )
-            assert any("CONSTITUTION_HARDCODED_OBJECT_COORDS" in e for e in audit_no_hardcoded_literals(bad_var))
-            assert any("CONSTITUTION_HARDCODED_OBJECT_COORDS" in e for e in audit_no_hardcoded_literals(bad_move))
-            assert any("CONSTITUTION_HARDCODED_OBJECT_COORDS" in e for e in audit_no_hardcoded_literals(bad_arr))
-            assert audit_no_hardcoded_literals(good_param) == []
-            return "精准拦截硬编码变量/字面坐标/坐标数组，零误杀纯参数化技能与测试块"
-        run_test("H08", "反硬编码静态审计器（audit_no_hardcoded_literals）正反红队验证", h08)
+            assert any("CUSTOM_HARDCODED_TARGET" in e for e in audit_no_hardcoded_literals(bad_var, preset=custom_preset))
+            assert any("CUSTOM_HARDCODED_TARGET" in e for e in audit_no_hardcoded_literals(bad_call, preset=custom_preset))
+            assert any("CUSTOM_HARDCODED_TARGET" in e for e in audit_no_hardcoded_literals(bad_arr, preset=custom_preset))
+            assert audit_no_hardcoded_literals(good_param, preset=custom_preset) == []
+            return "可插拔自定义领域预设精准拦截硬编码变量/字面调用/数值数组，零误杀纯参数化技能与测试块"
+        run_test("H08", "反硬编码静态审计器（可插拔预设）正反红队验证", h08)
 
         # H09: PlanComposer (COMPOSE) with Per-Step Dynamic Re-Sensing + Zero Vault Bloat + Fail-Fast
         def h09():
@@ -681,63 +697,88 @@ def main() -> int:
                 return f"1,001 技能倒排索引热召回均值={avg_warm}ms (冷建={cold_ms}ms)；新技能写入即刻自动失效缓存并排第 1"
         run_test("H16", "1,000+ 技能倒排缓存索引极速召回 (<10ms) + 写入自动失效", h16)
 
-        # H17: General-Purpose (Non-Robotics) Anti-Hardcoding Preset Verification
+        # H17: Default Domain-Agnostic Anti-Hardcoding Preset Verification
         def h17():
-            bad_ops_skill = """程序：硬编码订单退款技能
+            bad_generic_skill = """程序：硬编码实体编号技能
 底线：禁止整数溢出
-定义方法 执行退款，纯函数，接收（金额 为 整数），返回 整数
-  设 订单号 为 "ORD-998877"
-  返回 金额
+定义方法 执行操作，纯函数，接收（值 为 整数），返回 整数
+  设 实体ID 为 "ENT-998877"
+  返回 值
 设 参数们 为 proc.args()
 """
-            good_ops_skill = """程序：通用参数化退款技能
+            good_generic_skill = """程序：通用参数化操作技能
 底线：禁止整数溢出
-定义方法 执行退款，纯函数，接收（订单号 为 文本，金额 为 整数），返回 整数
+定义方法 执行操作，纯函数，接收（实体ID 为 文本，值 为 整数），返回 整数
   可变 备注(文本) 为 ""
-  返回 金额
+  返回 值
 测试 校验单测字面量放行
-  设 订单号 为 "ORD-TEST-01"
-  断言 执行退款(订单号, 100) 等于 100，说明 "单测块字面量应放行"
+  设 实体ID 为 "ENT-TEST-01"
+  断言 执行操作(实体ID, 100) 等于 100，说明 "单测块字面量应放行"
 设 参数们 为 proc.args()
 """
-            e_bad = audit_no_hardcoded_literals(bad_ops_skill, preset=GENERAL_AGENT_ANTI_HARDCODING_PRESET)
-            e_good = audit_no_hardcoded_literals(good_ops_skill, preset=GENERAL_AGENT_ANTI_HARDCODING_PRESET)
-            assert any("CONSTITUTION_HARDCODED_OBJECT_COORDS" in e for e in e_bad), f"general preset missed hardcoded order_id: {e_bad}"
+            # Default preset (preset=None) MUST now use GENERAL_AGENT_ANTI_HARDCODING_PRESET!
+            e_bad = audit_no_hardcoded_literals(bad_generic_skill)
+            e_good = audit_no_hardcoded_literals(good_generic_skill, preset=GENERAL_AGENT_ANTI_HARDCODING_PRESET)
+            assert any("CONSTITUTION_HARDCODED_LITERAL" in e for e in e_bad), f"default general preset missed hardcoded entity_id: {e_bad}"
             assert len(e_good) == 0, f"general preset false positive on clean skill: {e_good}"
-            return "通用非机器人预设精准拦截硬编码 `订单号=\"ORD-998877\"`，放行纯参数化与单测字面量"
-        run_test("H17", "通用非机器人反硬编码审计预设校验（业务实体 ID 防写死）", h17)
+            return "默认领域无关预设精准拦截硬编码 `实体ID=\"ENT-998877\"`，放行纯参数化与单测字面量"
+        run_test("H17", "默认领域无关反硬编码审计预设校验（实体 ID 防写死）", h17)
 
-        # H18: Built-in Latched E-Stop Gate & Post-Execution Physical Crash/E-Stop Fail-Closed Audit
+        # H18: Built-in Generic E-Stop/Incident Gate + Pluggable Domain Inspector/Extractor Adapters
         def h18():
             from infal_harness import ExecutionGuardPipeline
-            pipe = ExecutionGuardPipeline(max_retries=1)
             called = {"n": 0}
             def runner(_ctx):
                 called["n"] += 1
                 return {"ok": True}
-            # 1) Pre-latched E-stop MUST abort with 0 runner calls
-            r_pre = pipe.execute_guarded({}, runner, world_snapshot_fn=lambda: {"arm": {"estop": True, "estop_mode": "HOLD_BRAKE", "torque_lock": True}})
-            assert r_pre["ok"] is False and r_pre["error_code"] == "ABORT_ESTOP_ACTIVE" and "ESTOP_LATCHED" in r_pre["error"] and called["n"] == 0, f"pre estop leaked: {r_pre}"
-            # 2) Mid-flight E-stop MUST fail closed even if runner returns ok=True
-            state_box = {"calls": 0}
-            def snap_mid_estop():
-                state_box["calls"] += 1
-                if state_box["calls"] <= 2:
-                    return {"arm": {"estop": False, "torque_lock": True}, "crash_events": []}
-                return {"arm": {"estop": True, "estop_mode": "HOLD_BRAKE", "torque_lock": True}, "crash_events": []}
-            r_mid = pipe.execute_guarded({}, runner, world_snapshot_fn=snap_mid_estop)
-            assert r_mid["ok"] is False and r_mid["error_code"] == "ABORT_ESTOP_ACTIVE" and r_mid.get("runtime_estop_triggered"), f"mid estop faked ok: {r_mid}"
-            # 3) New physical crash during execution MUST fail closed even if runner returns ok=True
-            crash_box = {"calls": 0}
-            def snap_crash():
-                crash_box["calls"] += 1
-                if crash_box["calls"] <= 2:
-                    return {"arm": {"estop": False, "torque_lock": True}, "crash_events": []}
-                return {"arm": {"estop": False, "torque_lock": True}, "crash_events": [{"reason": "MIDAIR_DROP_CRASH"}]}
-            r_cr = pipe.execute_guarded({}, runner, world_snapshot_fn=snap_crash)
-            assert r_cr["ok"] is False and r_cr["error_code"] == "PHYSICAL_CRASH_DETECTED", f"crash faked ok: {r_cr}"
-            return "急停前锁存 0 执行拦截 + 运行中急停拒报 ok=True + 新增物理碰撞强制判负"
-        run_test("H18", "ExecutionGuardPipeline 内建急停锁存门禁与物理碰撞判负", h18)
+
+            # Part A: Domain-agnostic default pipeline inspects generic top-level `estop` & `incidents`
+            pipe_generic = ExecutionGuardPipeline(max_retries=1)
+            r_pre_g = pipe_generic.execute_guarded({}, runner, world_snapshot_fn=lambda: {"estop": True})
+            assert r_pre_g["ok"] is False and r_pre_g["error_code"] == "ABORT_ESTOP_ACTIVE" and "ESTOP_LATCHED" in r_pre_g["error"] and called["n"] == 0, f"generic pre estop leaked: {r_pre_g}"
+
+            inc_box = {"calls": 0}
+            def snap_generic_incident():
+                inc_box["calls"] += 1
+                if inc_box["calls"] <= 2:
+                    return {"estop": False, "incidents": []}
+                return {"estop": False, "incidents": [{"reason": "UNEXPECTED_STATE_BREACH"}]}
+            r_inc_g = pipe_generic.execute_guarded({}, runner, world_snapshot_fn=snap_generic_incident)
+            assert r_inc_g["ok"] is False and r_inc_g["error_code"] == "CRITICAL_INCIDENT_DETECTED", f"generic incident faked ok: {r_inc_g}"
+
+            # Part B: Domain-nested schema plugged cleanly via `state_inspector` & `incident_extractor`
+            pipe_adapter = ExecutionGuardPipeline(
+                max_retries=1,
+                state_inspector=lambda s: isinstance(s, dict) and bool((s.get("subsystem") or {}).get("locked")),
+                incident_extractor=lambda s: list((s or {}).get("domain_faults") or []) if isinstance(s, dict) else [],
+                incident_error_code="DOMAIN_FAULT_DETECTED",
+            )
+            called_b = {"n": 0}
+            def runner_b(_ctx):
+                called_b["n"] += 1
+                return {"ok": True}
+            r_pre_b = pipe_adapter.execute_guarded({}, runner_b, world_snapshot_fn=lambda: {"subsystem": {"locked": True}})
+            assert r_pre_b["ok"] is False and r_pre_b["error_code"] == "ABORT_ESTOP_ACTIVE" and called_b["n"] == 0, f"adapter pre estop leaked: {r_pre_b}"
+
+            mid_box = {"calls": 0}
+            def snap_mid_lock():
+                mid_box["calls"] += 1
+                if mid_box["calls"] <= 2:
+                    return {"subsystem": {"locked": False}, "domain_faults": []}
+                return {"subsystem": {"locked": True}, "domain_faults": []}
+            r_mid = pipe_adapter.execute_guarded({}, runner_b, world_snapshot_fn=snap_mid_lock)
+            assert r_mid["ok"] is False and r_mid["error_code"] == "ABORT_ESTOP_ACTIVE" and r_mid.get("runtime_estop_triggered"), f"adapter mid lock faked ok: {r_mid}"
+
+            fault_box = {"calls": 0}
+            def snap_domain_fault():
+                fault_box["calls"] += 1
+                if fault_box["calls"] <= 2:
+                    return {"subsystem": {"locked": False}, "domain_faults": []}
+                return {"subsystem": {"locked": False}, "domain_faults": [{"reason": "ENVELOPE_VIOLATION"}]}
+            r_cr = pipe_adapter.execute_guarded({}, runner_b, world_snapshot_fn=snap_domain_fault)
+            assert r_cr["ok"] is False and r_cr["error_code"] == "DOMAIN_FAULT_DETECTED", f"adapter fault faked ok: {r_cr}"
+            return "通用顶层 estop/incidents 闭环门禁 + 可插拔 state_inspector/incident_extractor 零业务侵入全通"
+        run_test("H18", "ExecutionGuardPipeline 通用急停/异常门禁与可插拔领域适配器", h18)
 
         # H19: ExecutionCancelToken Preemptive Subprocess Kill + PlanComposer Mid-Plan Abort
         def h19():
@@ -830,13 +871,22 @@ def main() -> int:
                 return f"5D 歧义硬拦截(DISAMBIGUATION_OPEN) + SUPERVISED L2 未签字硬拦截 + 人类确认签字放行 (risk=L2, scans={st20['clarify_scans_total']}, blocked={st20['clarify_blocked_total']})"
         run_test("H20", "编译期强制五维语义消歧与 V2.1 L2 风险门禁 (infal clarify)", h20)
 
-        # H21: Mandatory Runtime IntentClarificationGate in ExecutionGuardPipeline & PlanComposer
+        # H21: Mandatory Runtime IntentClarificationGate (Domain-Agnostic Core + Pluggable Domain Rules)
         def h21():
             from infal_harness import IntentAction, IntentClarificationGate, PlanComposer
-            gate = IntentClarificationGate()
+            gate = IntentClarificationGate(
+                domain_impossibility_rules=[
+                    {
+                        "code": "CUSTOM_DOMAIN_IMPOSSIBLE",
+                        "keywords": ["穿越时间线"],
+                        "reason": "自定义领域不可行规则拦截（零动作）。",
+                    }
+                ],
+                extra_keep_still_patterns=[r"锁定当前状态"],
+            )
             entities = [
-                {"id": "cup", "name": "蓝色杯子", "aliases": ["杯子", "蓝杯"]},
-                {"id": "cube", "name": "黄色方块", "aliases": ["方块", "黄方块"]},
+                {"id": "item_a", "name": "目标A", "aliases": ["对象甲"]},
+                {"id": "item_b", "name": "目标B", "aliases": ["对象乙"]},
             ]
             pipe = ExecutionGuardPipeline(max_retries=1, intent_gate=gate)
             ran = {"n": 0}
@@ -844,49 +894,54 @@ def main() -> int:
                 ran["n"] += 1
                 return {"ok": True}
 
-            # 1) Prohibition, conditional, unknown target in LLM JSON, implicit fallback -> ALL 0 runner calls!
-            r_proh = pipe.execute_guarded({}, runner, utterance="千万不要拿起蓝色杯子", known_entities=entities)
+            # 1) Prohibition, conditional, pluggable domain impossibility, unknown target, implicit fallback -> ALL 0 runner calls!
+            r_proh = pipe.execute_guarded({}, runner, utterance="千万不要操作目标A", known_entities=entities)
             assert r_proh["ok"] is False and r_proh["error_code"] == "PROHIBITION_HONORED" and ran["n"] == 0, f"prohibition leaked: {r_proh}"
 
-            r_cond = pipe.execute_guarded({}, runner, utterance="如果桌上有紫色香蕉，就拿起蓝色杯子", known_entities=entities)
+            r_cond = pipe.execute_guarded({}, runner, utterance="如果出现未知事件，就处理目标A", known_entities=entities)
             assert r_cond["ok"] is False and r_cond["error_code"] == "CONDITIONAL_OR_DEFERRED" and ran["n"] == 0, f"conditional leaked: {r_cond}"
+
+            r_dom = pipe.execute_guarded({}, runner, utterance="让目标A穿越时间线", known_entities=entities)
+            assert r_dom["ok"] is False and r_dom["error_code"] == "CUSTOM_DOMAIN_IMPOSSIBLE" and ran["n"] == 0, f"domain rule leaked: {r_dom}"
 
             r_llm_ghost = pipe.execute_guarded(
                 {}, runner,
-                resolved_intent={"decision": "REUSE", "skill_id": "skill_pickup_object", "requires_target": True, "target_name": "紫色兔子"},
+                resolved_intent={"decision": "REUSE", "skill_id": "skill_process_item", "requires_target": True, "target_name": "幽灵目标"},
                 known_entities=entities,
             )
             assert r_llm_ghost["ok"] is False and r_llm_ghost["error_code"] == "TARGET_OBJECT_NOT_FOUND" and ran["n"] == 0, f"ghost target leaked: {r_llm_ghost}"
 
             r_fb = pipe.execute_guarded(
                 {}, runner,
-                resolved_intent={"decision": "REUSE", "skill_id": "skill_pickup_object", "implicit_fallback": True},
+                resolved_intent={"decision": "REUSE", "skill_id": "skill_process_item", "implicit_fallback": True},
                 known_entities=entities,
             )
             assert r_fb["ok"] is False and r_fb["error_code"] == "IMPLICIT_FALLBACK_FORBIDDEN" and ran["n"] == 0, f"implicit fallback leaked: {r_fb}"
 
-            # 2) Keep-still returns ok=True HOLD_NO_OP with 0 runner calls!
-            r_hold = pipe.execute_guarded({}, runner, utterance="别松爪，保持不动", known_entities=entities)
-            assert r_hold["ok"] is True and r_hold.get("action") == IntentAction.HOLD_NO_OP.value and ran["n"] == 0, f"keep-still ran actuator: {r_hold}"
+            # 2) Both generic & injected keep-still return ok=True HOLD_NO_OP with 0 runner calls!
+            r_hold = pipe.execute_guarded({}, runner, utterance="保持不动", known_entities=entities)
+            assert r_hold["ok"] is True and r_hold.get("action") == IntentAction.HOLD_NO_OP.value and ran["n"] == 0, f"keep-still ran: {r_hold}"
+            r_hold2 = pipe.execute_guarded({}, runner, utterance="锁定当前状态", known_entities=entities)
+            assert r_hold2["ok"] is True and r_hold2.get("action") == IntentAction.HOLD_NO_OP.value and ran["n"] == 0, f"custom keep-still ran: {r_hold2}"
 
             # 3) Contrastive negation resolves pronoun "它" cleanly
-            v_con = gate.evaluate_utterance("不要把蓝色杯子放到左边，把它放到右边", entities)
-            assert v_con.allowed is True and "蓝色杯子" in v_con.sanitized_utterance and "右边" in v_con.sanitized_utterance, f"contrastive failed: {v_con}"
+            v_con = gate.evaluate_utterance("不要把目标A移到甲区，把它移到乙区", entities)
+            assert v_con.allowed is True and "目标A" in v_con.sanitized_utterance and "乙区" in v_con.sanitized_utterance, f"contrastive failed: {v_con}"
 
             # 4) PlanComposer atomically rejects multi-step plan BEFORE Step 1 if Step 2 requires clarification!
             comp = PlanComposer(intent_gate=gate)
             steps_ran = []
             c_res = comp.execute_plan(
-                "先把杯子放左边，再把紫色兔子放右边",
-                [PlanStep(skill_id="skill_pick_and_place", utterance="把蓝色杯子放左边"), PlanStep(skill_id="", decision="CLARIFY", utterance="把紫色兔子放右边")],
+                "先处理目标A，再处理幽灵目标",
+                [PlanStep(skill_id="skill_process_item", utterance="处理目标A"), PlanStep(skill_id="", decision="CLARIFY", utterance="处理幽灵目标")],
                 lambda st, i, n: (steps_ran.append(st.skill_id) or {"ok": True}),
                 world_state_provider=lambda: {"objects": entities},
             )
             assert c_res["ok"] is False and c_res.get("blocked") is True and len(steps_ran) == 0, f"composer ran step 1 before rejecting bad step 2: {c_res}"
             gs = gate.stats()
-            assert gs["evaluated_count"] >= 6 and gs["blocked_count"] >= 4, f"intent gate stats missing: {gs}"
-            return f"禁止/条件/幻觉目标/隐式兜底 0 执行硬拒 + 保静 HOLD_NO_OP + 指代消歧 + PlanComposer 整单前置拒执 (eval={gs['evaluated_count']}, blocked={gs['blocked_count']})"
-        run_test("H21", "运行期强制 IntentClarificationGate（离线与 LLM 统一 Fail-Closed 门禁）", h21)
+            assert gs["evaluated_count"] >= 8 and gs["blocked_count"] >= 5, f"intent gate stats missing: {gs}"
+            return f"禁止/条件/可插拔领域不可行/幻觉目标/隐式兜底 0 执行硬拒 + 保静 HOLD_NO_OP + 指代消歧 + 整单前置拒执 (eval={gs['evaluated_count']}, blocked={gs['blocked_count']})"
+        run_test("H21", "运行期强制 IntentClarificationGate（领域无关内核 + 可插拔领域规则）", h21)
 
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0

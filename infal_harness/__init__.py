@@ -1,7 +1,7 @@
 """
 Infal Harness (`infal-harness`) — Zero-Dependency Upper-Layer Cognitive, Memory,
 Skill Distillation, Multi-Step Atomic Composition, Closed-Loop Guard, and
-Constitutional Governance SDK for Infal Verifiable Agents & Robots.
+Constitutional Governance SDK for Infal Verifiable Agents.
 """
 
 from .clarification import (
@@ -25,7 +25,6 @@ from .core import (
 )
 from .distillation import (
     GENERAL_AGENT_ANTI_HARDCODING_PRESET,
-    ROBOTICS_ANTI_HARDCODING_PRESET,
     SkillDistiller,
     SkillScope,
     audit_no_hardcoded_literals,
@@ -55,7 +54,6 @@ __all__ = [
     "PACKAGED_KERNEL_PATH",
     "SkillScope",
     "SkillDistiller",
-    "ROBOTICS_ANTI_HARDCODING_PRESET",
     "GENERAL_AGENT_ANTI_HARDCODING_PRESET",
     "audit_no_hardcoded_literals",
     "strip_comments_and_strings",
