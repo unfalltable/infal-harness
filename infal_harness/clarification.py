@@ -482,34 +482,49 @@ class IntentClarificationGate:
                 suggestions=[n for n in avail_names if n],
             ))
 
-        if decision == "COMPOSE" or isinstance(intent.get("steps"), list):
-            steps = intent.get("steps") or []
-            if not steps:
+        has_steps_field = "steps" in intent and intent.get("steps") is not None
+        if decision == "COMPOSE" or has_steps_field:
+            raw_steps = intent.get("steps")
+            if not isinstance(raw_steps, list):
+                return _emit(ClarificationVerdict(
+                    allowed=False,
+                    action=IntentAction.CLARIFY_REQUIRED.value,
+                    code="INVALID_INTENT_PAYLOAD",
+                    reason="多步复合计划的 steps 字段必须为数组，Fail-Closed 拒绝执行（零动作）。",
+                ))
+            if not raw_steps:
                 return _emit(ClarificationVerdict(
                     allowed=False,
                     action=IntentAction.CLARIFY_REQUIRED.value,
                     code="EMPTY_COMPOSE_PLAN",
                     reason="多步复合计划为空，拒绝执行。",
                 ))
-            for idx, st in enumerate(steps, start=1):
-                if isinstance(st, dict):
-                    sv = self.validate_resolved_intent(
-                        st, known_entities, allow_fallback=allow_fallback, record_stats=False
-                    )
-                    if not sv.allowed:
-                        return _emit(ClarificationVerdict(
-                            allowed=False,
-                            action=IntentAction.CLARIFY_REQUIRED.value,
-                            code=sv.code or "COMPOUND_STEP_INVALID",
-                            reason=f"多步计划第 {idx} 步未通过意图澄清校验：{sv.reason}（整单拒绝，零动作）。",
-                            suggestions=sv.suggestions,
-                            metadata={"failed_step": idx, "step_code": sv.code},
-                        ))
+            for idx, st in enumerate(raw_steps, start=1):
+                if not isinstance(st, dict):
+                    return _emit(ClarificationVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="INVALID_INTENT_PAYLOAD",
+                        reason=f"多步计划第 {idx} 步不是合法结构化对象，整单拒绝（零动作）。",
+                        metadata={"failed_step": idx, "step_code": "INVALID_INTENT_PAYLOAD"},
+                    ))
+                sv = self.validate_resolved_intent(
+                    st, known_entities, allow_fallback=allow_fallback, record_stats=False
+                )
+                if not sv.allowed:
+                    return _emit(ClarificationVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code=sv.code or "COMPOUND_STEP_INVALID",
+                        reason=f"多步计划第 {idx} 步未通过意图澄清校验：{sv.reason}（整单拒绝，零动作）。",
+                        suggestions=sv.suggestions,
+                        metadata={"failed_step": idx, "step_code": sv.code},
+                    ))
             return _emit(ClarificationVerdict(
                 allowed=True,
                 action=IntentAction.EXECUTE.value,
                 code="OK",
-                reason=f"多步计划 {len(steps)} 步均已通过意图契约校验。",
+                reason=f"多步计划 {len(raw_steps)} 步均已通过意图契约校验。",
             ))
 
         skill_id = str(intent.get("skill_id") or "").strip()
@@ -526,30 +541,43 @@ class IntentClarificationGate:
         # Target existence check when planner indicates a target is required or explicitly supplies one
         requires_target = bool(intent.get("requires_target"))
         target_obj = intent.get("target_obj")
-        target_id = intent.get("target_id") or (target_obj.get("id") if isinstance(target_obj, dict) else None)
-        target_name = intent.get("target_name") or (target_obj.get("name") if isinstance(target_obj, dict) else None)
-        if requires_target and not (target_obj or target_id or target_name):
+        raw_tid = intent.get("target_id") if intent.get("target_id") is not None else (
+            target_obj.get("id") if isinstance(target_obj, dict) else None
+        )
+        raw_tname = intent.get("target_name") if intent.get("target_name") is not None else (
+            target_obj.get("name") if isinstance(target_obj, dict) else None
+        )
+        target_id = str(raw_tid).strip() if raw_tid is not None and str(raw_tid).strip() else None
+        target_name = str(raw_tname).strip() if raw_tname is not None and str(raw_tname).strip() else None
+        if requires_target and not (target_id or target_name):
             return _emit(ClarificationVerdict(
                 allowed=False,
                 action=IntentAction.CLARIFY_REQUIRED.value,
                 code="TARGET_OBJECT_MISSING",
-                reason="未指定或未在实时环境中检测到目标对象，拒绝替代执行（零动作）。",
+                reason="未指定或未在实时环境中检测到有效目标标识（id/name），拒绝替代执行（零动作）。",
                 suggestions=[n for n in avail_names if n],
             ))
 
         if known_entities is not None and (target_id or target_name):
-            known_terms = set()
+            tid_low = target_id.lower() if target_id else None
+            tname_low = target_name.lower() if target_name else None
+            matched_ent = None
             for ent in known_entities:
-                if isinstance(ent, dict):
-                    for t in _entity_terms(ent):
-                        known_terms.add(t.lower())
-            probe_terms = [str(x).strip().lower() for x in (target_id, target_name) if x]
-            if known_terms and not any(pt in known_terms for pt in probe_terms):
+                if not isinstance(ent, dict):
+                    continue
+                ent_id = str(ent.get("id") or "").strip().lower()
+                ent_terms = {t.lower() for t in _entity_terms(ent)}
+                id_ok = (tid_low is None) or (ent_id == tid_low) or (tid_low in ent_terms and not ent_id)
+                name_ok = (tname_low is None) or (tname_low in ent_terms)
+                if id_ok and name_ok:
+                    matched_ent = ent
+                    break
+            if matched_ent is None:
                 return _emit(ClarificationVerdict(
                     allowed=False,
                     action=IntentAction.CLARIFY_REQUIRED.value,
                     code="TARGET_OBJECT_NOT_FOUND",
-                    reason=f"规划目标「{target_name or target_id}」不在当前实时环境对象列表中，拒绝幻觉执行（零动作）。",
+                    reason=f"规划目标「{target_name or target_id}」不在当前实时环境对象列表中或 ID/名称不匹配，拒绝幻觉执行（零动作）。",
                     suggestions=[n for n in avail_names if n],
                 ))
 

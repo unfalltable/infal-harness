@@ -79,10 +79,10 @@ def main() -> int:
             assert h.kernel.available(), "Set INFAL_BIN=/path/to/infal or add `infal` to PATH"
             print(f"[1] Infal kernel ready: {h.kernel.infal_bin}")
 
-            # 1. Anti-Hardcoding Gate rejects hardcoded coordinates/vars in reusable skills
+            # 1. Anti-Hardcoding Gate rejects hardcoded entity ID literals in reusable skills
             bad_skill = (
-                '程序：硬编码反例\n定义方法 执行，接收（地址 为 文本），返回 整数\n'
-                '  设 目标X 为 195\n  设 _1 为 机械臂.安全控制夹爪(地址, 95)\n  返回 0\n设 p 为 proc.args()\n'
+                '程序：硬编码反例\n定义方法 执行，接收（值 为 整数），返回 整数\n'
+                '  设 实体ID 为 "ENT-998877"\n  返回 值\n设 p 为 proc.args()\n'
             )
             audit_errs = audit_no_hardcoded_literals(bad_skill)
             assert audit_errs, "Expected anti-hardcoding rejection"

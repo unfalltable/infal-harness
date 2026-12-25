@@ -943,6 +943,85 @@ def main() -> int:
             return f"禁止/条件/可插拔领域不可行/幻觉目标/隐式兜底 0 执行硬拒 + 保静 HOLD_NO_OP + 指代消歧 + 整单前置拒执 (eval={gs['evaluated_count']}, blocked={gs['blocked_count']})"
         run_test("H21", "运行期强制 IntentClarificationGate（领域无关内核 + 可插拔领域规则）", h21)
 
+        # H22: Strict Boundary Hardening (11 QA Edge Cases: Empty Entities, Mismatched ID/Name, Non-Dict Payloads,
+        #      Step-Level Hold, Second Snapshot & Post-Retry E-Stop, Multi-Mode E-Stop, Rolling Incident Buffers)
+        def h22():
+            from infal_harness import IntentClarificationGate, PlanComposer, PlanStep, PostVerifyResult
+            gate = IntentClarificationGate()
+            ents = [{"id": "item_a", "name": "目标A", "aliases": ["对象甲"]}]
+            pipe = ExecutionGuardPipeline(max_retries=1, intent_gate=gate)
+            calls = {"n": 0}
+            def runner(_ctx):
+                calls["n"] += 1
+                return {"ok": True}
+
+            # 1-3: Target entity edge cases (empty live list, mismatched ID+name, junk target_obj)
+            r1 = pipe.execute_guarded({}, runner, resolved_intent={"skill_id": "s1", "requires_target": True, "target_id": "item_a"}, known_entities=[])
+            assert r1["ok"] is False and r1["error_code"] == "TARGET_OBJECT_NOT_FOUND" and calls["n"] == 0, f"empty list leaked: {r1}"
+            r2 = pipe.execute_guarded({}, runner, resolved_intent={"skill_id": "s1", "requires_target": True, "target_id": "bogus_id", "target_name": "目标A"}, known_entities=ents)
+            assert r2["ok"] is False and r2["error_code"] == "TARGET_OBJECT_NOT_FOUND" and calls["n"] == 0, f"unknown id + known name leaked: {r2}"
+            r3 = pipe.execute_guarded({}, runner, resolved_intent={"skill_id": "s1", "requires_target": True, "target_obj": {"foo": "bar"}}, known_entities=ents)
+            assert r3["ok"] is False and r3["error_code"] == "TARGET_OBJECT_MISSING" and calls["n"] == 0, f"junk target_obj leaked: {r3}"
+
+            # 4-6: Non-dict resolved_intent, non-dict step 2, string steps
+            r4 = pipe.execute_guarded({}, runner, resolved_intent="not_a_dict", known_entities=ents)
+            assert r4["ok"] is False and r4["error_code"] == "INVALID_INTENT_PAYLOAD" and calls["n"] == 0, f"non-dict intent leaked: {r4}"
+            r5 = pipe.execute_guarded({}, runner, resolved_intent={"decision": "COMPOSE", "steps": [{"skill_id": "s1"}, "bad_step"]}, known_entities=ents)
+            assert r5["ok"] is False and r5["error_code"] == "INVALID_INTENT_PAYLOAD" and calls["n"] == 0, f"non-dict step2 leaked: {r5}"
+            r6 = pipe.execute_guarded({}, runner, resolved_intent={"decision": "COMPOSE", "steps": "not_a_list"}, known_entities=ents)
+            assert r6["ok"] is False and r6["error_code"] == "INVALID_INTENT_PAYLOAD" and calls["n"] == 0, f"string steps leaked: {r6}"
+
+            # 7: Step-level HOLD_NO_OP in PlanComposer MUST NOT invoke step_executor
+            comp = PlanComposer(intent_gate=gate)
+            step_calls = []
+            c_hold = comp.execute_plan(
+                "执行步骤",
+                [PlanStep(skill_id="s1", utterance="保持不动")],
+                lambda st, i, n: (step_calls.append(i) or {"ok": True}),
+            )
+            assert c_hold["ok"] is True and c_hold["blocked"] is False and step_calls == [], f"step hold called executor: {c_hold} {step_calls}"
+
+            # 8: E-stop active on second pre-execution snapshot (after Phase 1) -> 0 runner calls!
+            s8 = {"k": 0}
+            def snap_second_estop():
+                s8["k"] += 1
+                return {"estop": False} if s8["k"] == 1 else {"estop": True}
+            r8 = pipe.execute_guarded({}, runner, world_snapshot_fn=snap_second_estop)
+            assert r8["ok"] is False and r8["error_code"] == "ABORT_ESTOP_ACTIVE" and calls["n"] == 0, f"2nd pre-exec estop ran runner: {r8} calls={calls['n']}"
+
+            # 9: E-stop latched during before_retry -> 1 runner call total (NO 2nd call)!
+            retry_calls = {"n": 0}
+            estop_box = {"latched": False}
+            pipe_r = ExecutionGuardPipeline(max_retries=1)
+            pipe_r.add_post_verifier("fail_once", lambda c, pre, post: PostVerifyResult(ok=False, should_retry=True, code="RETRY_ME", message="retry"))
+            pipe_r.set_before_retry(lambda c, v, a: estop_box.update({"latched": True}))
+            r9 = pipe_r.execute_guarded({}, lambda _c: (retry_calls.update({"n": retry_calls["n"] + 1}) or {"ok": True}), world_snapshot_fn=lambda: {"estop": estop_box["latched"]})
+            assert r9["ok"] is False and r9["error_code"] == "ABORT_ESTOP_ACTIVE" and retry_calls["n"] == 1, f"before_retry estop ran 2nd time: {r9} calls={retry_calls['n']}"
+
+            # 10: Inactive halt_mode="NORMAL" MUST NOT mask active estop_mode="HOLD_BRAKE"
+            r10 = pipe.execute_guarded({}, runner, world_snapshot_fn=lambda: {"halt_mode": "NORMAL", "estop_mode": "HOLD_BRAKE"})
+            assert r10["ok"] is False and r10["error_code"] == "ABORT_ESTOP_ACTIVE" and calls["n"] == 0, f"halt_mode masked estop_mode: {r10}"
+
+            # 11: Rolling fixed-capacity incidents shift while fault_events stays unchanged -> MUST detect exact new incident!
+            roll = {"k": 0}
+            def snap_rolling():
+                roll["k"] += 1
+                if roll["k"] <= 2:
+                    return {
+                        "estop": False,
+                        "incidents": [{"seq": i, "reason": f"OLD_{i}"} for i in range(1, 11)],
+                        "fault_events": [{"seq": 1, "reason": "OLD_UNRELATED_FAULT"}],
+                    }
+                return {
+                    "estop": False,
+                    "incidents": [{"seq": i, "reason": f"OLD_{i}"} for i in range(2, 11)] + [{"seq": 11, "reason": "NEW_ROLLING_BREACH"}],
+                    "fault_events": [{"seq": 1, "reason": "OLD_UNRELATED_FAULT"}],
+                }
+            r11 = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_rolling)
+            assert r11["ok"] is False and r11["error_code"] == "CRITICAL_INCIDENT_DETECTED" and "NEW_ROLLING_BREACH" in r11["error"], f"rolling incident missed or misattributed: {r11}"
+            return "11 项严苛边界全通：空实体/ID冲突/非对象载荷/单步保静/二检与重试前急停/多模式不遮蔽/滚动事件窗精确归因"
+        run_test("H22", "11 项高危边界门禁回归（契约严格校验 + 二次急停复检 + 分流滚动事件精准归因）", h22)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:

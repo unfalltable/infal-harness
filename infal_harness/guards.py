@@ -20,17 +20,18 @@ Decouples the universal lifecycle safety harness from domain-specific rules:
 
 from __future__ import annotations
 
+import json
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from .clarification import ClarificationVerdict, IntentAction, IntentClarificationGate
 
 
 StateInspectorFn = Callable[[Optional[Dict[str, Any]]], bool]
-IncidentExtractorFn = Callable[[Optional[Dict[str, Any]]], Sequence[Any]]
+IncidentExtractorFn = Callable[[Optional[Dict[str, Any]]], Union[Sequence[Any], Dict[str, Sequence[Any]]]]
 
 
 def is_world_estopped(
@@ -40,36 +41,90 @@ def is_world_estopped(
 ) -> bool:
     """
     Return True if a Tier-0 world snapshot reports an active latched E-stop/halt/lockout state.
-    Core inspects only generic top-level keys (`estop`, `halted`, `locked_out`, `halt_mode`,
-    `estop_mode`, `estopMode`); domain-nested schemas plug in via `state_inspector`.
+    Core inspects ALL generic top-level keys independently (`estop`, `halted`, `locked_out`,
+    `halt_mode`, `estop_mode`, `estopMode`) so an inactive value on one key never masks an active
+    stop mode on another; domain-nested schemas plug in via `state_inspector`.
     """
     if isinstance(snap, dict):
         if bool(snap.get("estop")) or bool(snap.get("halted")) or bool(snap.get("locked_out")):
             return True
-        mode = str(snap.get("halt_mode") or snap.get("estop_mode") or snap.get("estopMode") or "").upper()
-        if mode in ("HOLD_BRAKE", "TORQUE_OFF", "LOCKED", "HALTED", "EMERGENCY_STOP"):
-            return True
+        active_modes = ("HOLD_BRAKE", "TORQUE_OFF", "LOCKED", "HALTED", "EMERGENCY_STOP")
+        for key in ("halt_mode", "estop_mode", "estopMode"):
+            mode = str(snap.get(key) or "").strip().upper()
+            if mode in active_modes:
+                return True
     if state_inspector is not None:
         return bool(state_inspector(snap))
     return False
 
 
-def _incident_signature(
+def _canonical_event_key(evt: Any) -> str:
+    try:
+        return json.dumps(evt, ensure_ascii=False, sort_keys=True, default=str)
+    except Exception:
+        return repr(evt)
+
+
+def _extract_incident_streams(
     snap: Optional[Dict[str, Any]],
     *,
     incident_extractor: Optional[IncidentExtractorFn] = None,
-) -> Tuple[int, Any]:
+) -> Dict[str, List[Tuple[str, Any]]]:
+    """
+    Extract named incident streams independently so rolling-window shifts in one stream
+    are NEVER masked or misattributed by unchanged events in another stream.
+    """
+    streams: Dict[str, List[Tuple[str, Any]]] = {}
     if incident_extractor is not None:
-        evts = list(incident_extractor(snap) or [])
-        return (len(evts), evts[-1] if evts else None)
+        raw = incident_extractor(snap)
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, (list, tuple)):
+                    streams[str(k)] = [(_canonical_event_key(item), item) for item in v]
+            return streams
+        evts = list(raw or [])
+        streams["custom"] = [(_canonical_event_key(item), item) for item in evts]
+        return streams
     if not isinstance(snap, dict):
-        return (0, None)
-    evts_generic: List[Any] = []
+        return streams
     for key in ("incidents", "fault_events"):
         val = snap.get(key)
         if isinstance(val, list):
-            evts_generic.extend(val)
-    return (len(evts_generic), evts_generic[-1] if evts_generic else None)
+            streams[key] = [(_canonical_event_key(item), item) for item in val]
+    return streams
+
+
+def _detect_new_incidents(
+    pre_streams: Dict[str, List[Tuple[str, Any]]],
+    post_streams: Dict[str, List[Tuple[str, Any]]],
+) -> List[Tuple[str, Any]]:
+    """
+    Detect newly appended events per stream via longest suffix-prefix overlap.
+    Catches both growing lists and fixed-capacity rolling buffers while accurately
+    identifying the exact newly-added incident(s).
+    """
+    new_items: List[Tuple[str, Any]] = []
+    for stream_name, post_list in post_streams.items():
+        if not post_list:
+            continue
+        pre_list = pre_streams.get(stream_name, [])
+        pre_keys = [k for k, _ in pre_list]
+        post_keys = [k for k, _ in post_list]
+        if post_keys == pre_keys:
+            continue
+        # Ignore pure tail-truncation where no new items were added
+        if len(post_keys) < len(pre_keys) and pre_keys[: len(post_keys)] == post_keys:
+            continue
+        max_ov = min(len(pre_keys), len(post_keys))
+        overlap = 0
+        for k in range(max_ov, 0, -1):
+            if pre_keys[len(pre_keys) - k :] == post_keys[:k]:
+                overlap = k
+                break
+        if overlap < len(post_list):
+            for _, raw_item in post_list[overlap:]:
+                new_items.append((stream_name, raw_item))
+    return new_items
 
 
 class ExecutionCancelToken:
@@ -287,7 +342,7 @@ class ExecutionGuardPipeline:
                     eff_verdict = v_utt
             if eff_verdict is None:
                 res_int = resolved_intent if resolved_intent is not None else context.get("resolved_intent")
-                if isinstance(res_int, dict):
+                if res_int is not None:
                     v_int = active_gate.validate_resolved_intent(res_int, ents)
                     if not v_int.allowed:
                         eff_verdict = v_int
@@ -357,15 +412,25 @@ class ExecutionGuardPipeline:
 
         # Phase 2 & 3: Execute + Built-in E-Stop/Incident Audit + Closed-Loop Post-Verification + Bounded Auto-Retry
         pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else pre_snap
-        pre_incidents = _incident_signature(pre_snap, incident_extractor=self.incident_extractor)
+        pre_incidents = _extract_incident_streams(pre_snap, incident_extractor=self.incident_extractor)
         retries_done = 0
         last_exec: Dict[str, Any] = {}
 
         while True:
-            if cancel_token is not None and cancel_token.is_cancelled(expected_generation):
-                msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到急停抢占 ({cancel_token.reason() or 'ESTOP'})"
+            iter_snap = pre_snap if retries_done == 0 else (
+                world_snapshot_fn() if world_snapshot_fn is not None else {}
+            )
+            if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or is_world_estopped(
+                iter_snap, state_inspector=self.state_inspector
+            ):
+                reason_txt = (
+                    cancel_token.reason() or "ESTOP"
+                    if (cancel_token is not None and cancel_token.is_cancelled(expected_generation))
+                    else "ESTOP_LATCHED"
+                )
+                msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到急停锁存或抢占取消 ({reason_txt})，已零执行中止！"
                 stages.append({
-                    "name": "🛑 急停抢占门禁 (ABORT_ESTOP_ACTIVE)",
+                    "name": "🛑 运行前急停锁存门禁 (ABORT_ESTOP_ACTIVE)",
                     "ok": False,
                     "ms": 0.0,
                     "code": "ABORT_ESTOP_ACTIVE",
@@ -381,16 +446,16 @@ class ExecutionGuardPipeline:
                     "retries": retries_done,
                     "execution": last_exec or None,
                 }
+            if retries_done > 0:
+                pre_snap = iter_snap
+                pre_incidents = _extract_incident_streams(pre_snap, incident_extractor=self.incident_extractor)
 
             last_exec = runner_fn(context)
             post_snap = world_snapshot_fn() if world_snapshot_fn is not None else {}
             post_estop = is_world_estopped(post_snap, state_inspector=self.state_inspector)
             post_cancelled = bool(cancel_token is not None and cancel_token.is_cancelled(expected_generation))
-            post_incidents = _incident_signature(post_snap, incident_extractor=self.incident_extractor)
-            new_incident = (post_incidents != pre_incidents) and (
-                post_incidents[0] > pre_incidents[0]
-                or (post_incidents[0] > 0 and post_incidents[1] != pre_incidents[1])
-            )
+            post_incidents = _extract_incident_streams(post_snap, incident_extractor=self.incident_extractor)
+            new_incidents = _detect_new_incidents(pre_incidents, post_incidents)
 
             if post_cancelled or post_estop:
                 orig_err = str(last_exec.get("error") or last_exec.get("stdout") or "").strip()
@@ -415,8 +480,8 @@ class ExecutionGuardPipeline:
                     "execution": last_exec,
                 }
 
-            if new_incident:
-                latest_evt = post_incidents[1]
+            if new_incidents:
+                _, latest_evt = new_incidents[-1]
                 if isinstance(latest_evt, dict):
                     latest_reason = str(latest_evt.get("reason") or latest_evt.get("code") or latest_evt)
                 elif latest_evt is not None:

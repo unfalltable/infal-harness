@@ -82,6 +82,7 @@ class PlanComposer:
                 "elapsed_ms": 0.0,
             }
 
+        hold_step_indices: set[int] = set()
         # Atomic pre-validation across ALL steps via IntentClarificationGate BEFORE Step 1 runs!
         if self.intent_gate is not None:
             init_state = world_state_provider() if world_state_provider is not None else (
@@ -117,6 +118,9 @@ class PlanComposer:
                     }
                 if st.utterance:
                     sv = self.intent_gate.evaluate_utterance(st.utterance, known_ents, record_stats=False)
+                    if sv.action == IntentAction.HOLD_NO_OP.value:
+                        hold_step_indices.add(s_idx)
+                        continue
                     if not sv.allowed:
                         return {
                             "ok": False,
@@ -147,6 +151,22 @@ class PlanComposer:
                 any_blocked = True
                 any_estop = True
                 break
+
+            if idx in hold_step_indices:
+                step_results.append({
+                    "step": idx,
+                    "utterance": step.utterance or goal_utterance,
+                    "skill_id": step.skill_id,
+                    "args": list(step.args),
+                    "reused_from_vault": True,
+                    "ok": True,
+                    "blocked": False,
+                    "runtime_estop_triggered": False,
+                    "action": IntentAction.HOLD_NO_OP.value,
+                    "elapsed_ms": 0.0,
+                    "raw": {"ok": True, "action": IntentAction.HOLD_NO_OP.value},
+                })
+                continue
 
             # Per-step dynamic re-sensing: refresh live world state & re-resolve symbolic object refs BEFORE executing step!
             if arg_resolver is not None:
