@@ -1279,6 +1279,111 @@ def main() -> int:
             return "缺 epoch 残缺基线保留实时换代检测 + 事件清空重现检测 + 4301 位整数零 ValueError 序列化 + 重试前非急停重置零二次执行"
         run_test("H26", "残缺基线两段独立核验 + 4301 位整数安全序列化 + 重试前换代门禁回归", h26)
 
+        # H27: 4b8a Regressions — Deep nested events (>16 depth, no seq), transient Phase-0 incident disappearance (W04/A02),
+        #      intermittent omitted epoch (A04/R04), huge 4301-digit epoch (X01/X02), & circular event safety
+        def h27():
+            def make_deep_evt(depth: int, leaf_val: int) -> dict:
+                d = {"leaf": leaf_val}
+                for _ in range(depth):
+                    d = {"nested": d}
+                return {"reason": "SENSOR", "details": d}
+
+            # 1) Depth-17 & Depth-25 nested leaf change without top-level seq MUST be detected pre-exec (0 calls) AND post-exec (1 call)!
+            for d_lvl in (17, 25):
+                c_pre = {"n": 0}
+                base_d = {"epoch": 1, "estop": False, "incidents": [make_deep_evt(d_lvl, 1)]}
+                live_d = {"epoch": 1, "estop": False, "incidents": [make_deep_evt(d_lvl, 2)]}
+                r_pre = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                    {},
+                    lambda _c: (c_pre.update({"n": c_pre["n"] + 1}) or {"ok": True}),
+                    world_snapshot_fn=lambda: live_d,
+                    baseline_snapshot=base_d,
+                )
+                assert r_pre["ok"] is False and r_pre["error_code"] == "CRITICAL_INCIDENT_DETECTED" and c_pre["n"] == 0, f"depth {d_lvl} pre-exec missed: {r_pre}"
+
+                s_post = {"k": 0}
+                def snap_post(_d=d_lvl):
+                    s_post["k"] += 1
+                    return {"epoch": 1, "estop": False, "incidents": [make_deep_evt(_d, 1 if s_post["k"] <= 2 else 2)]}
+                r_post = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_post)
+                assert r_post["ok"] is False and r_post["error_code"] == "CRITICAL_INCIDENT_DETECTED", f"depth {d_lvl} post-exec missed: {r_post}"
+
+            # 2) W04 / A02: Transient incident observed on first sample (Phase 0) that disappears before Phase 2 MUST abort with 0 runner calls!
+            c_w04 = {"n": 0}
+            k_w04 = {"k": 0}
+            def snap_w04():
+                k_w04["k"] += 1
+                if k_w04["k"] == 1:
+                    return {"epoch": 1, "estop": False, "incidents": [{"seq": 9, "reason": "TRANSIENT_P0_FAULT"}]}
+                return {"epoch": 1, "estop": False, "incidents": []}
+            r_w04 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {},
+                lambda _c: (c_w04.update({"n": c_w04["n"] + 1}) or {"ok": True}),
+                world_snapshot_fn=snap_w04,
+                baseline_snapshot={"epoch": 1, "estop": False, "incidents": []},
+            )
+            assert r_w04["ok"] is False and r_w04["error_code"] == "CRITICAL_INCIDENT_DETECTED" and c_w04["n"] == 0 and "TRANSIENT_P0_FAULT" in r_w04["error"], f"W04 transient missed: {r_w04}"
+
+            # 3) A04 & R04: Intermittent omitted `epoch` MUST NOT erase last known epoch!
+            c_a04 = {"n": 0}
+            k_a04 = {"k": 0}
+            def snap_a04():
+                k_a04["k"] += 1
+                return {"epoch": 2, "estop": False, "incidents": []} if k_a04["k"] == 1 else {"estop": False, "incidents": []}
+            r_a04 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {},
+                lambda _c: (c_a04.update({"n": c_a04["n"] + 1}) or {"ok": True}),
+                world_snapshot_fn=snap_a04,
+                baseline_snapshot={"epoch": 1, "estop": False, "incidents": []},
+            )
+            assert r_a04["ok"] is False and r_a04["error_code"] == "STATE_EPOCH_RESET" and c_a04["n"] == 0 and r_a04.get("epoch_changed") is True, f"A04 omitted epoch missed: {r_a04}"
+
+            c_r04 = {"n": 0}
+            k_r04 = {"k": 0}
+            def snap_r04():
+                k_r04["k"] += 1
+                if k_r04["k"] <= 2:
+                    return {"epoch": 1, "estop": False, "incidents": []}
+                if k_r04["k"] == 3:
+                    return {"estop": False, "incidents": []}
+                return {"epoch": 2, "estop": False, "incidents": []}
+            pipe_r04 = ExecutionGuardPipeline(max_retries=1)
+            pipe_r04.add_post_verifier("fail_once", lambda c, pre, post: PostVerifyResult(ok=False, should_retry=True, code="RETRY", message="retry"))
+            r_r04 = pipe_r04.execute_guarded(
+                {},
+                lambda _c: (c_r04.update({"n": c_r04["n"] + 1}) or {"ok": True}),
+                world_snapshot_fn=snap_r04,
+            )
+            assert r_r04["ok"] is False and r_r04["error_code"] == "STATE_EPOCH_RESET" and c_r04["n"] == 1 and r_r04.get("epoch_changed") is True, f"R04 retry omitted epoch missed: {r_r04}"
+
+            # 4) X01 & X02: Huge 4301-digit `epoch = 10**4300` MUST return structured result with ZERO ValueError!
+            huge_ep = 10 ** 4300
+            r_x01 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {}, lambda _c: {"ok": True},
+                world_snapshot_fn=lambda: {"epoch": huge_ep, "estop": True, "incidents": []},
+                baseline_snapshot={"epoch": 1, "estop": False, "incidents": []},
+            )
+            assert r_x01["ok"] is False and r_x01["error_code"] == "ABORT_ESTOP_ACTIVE" and r_x01.get("epoch_changed") is True, f"X01 huge epoch failed: {r_x01}"
+
+            k_x02 = {"k": 0}
+            def snap_x02():
+                k_x02["k"] += 1
+                return {"epoch": 1, "estop": False, "incidents": []} if k_x02["k"] <= 2 else {"epoch": huge_ep, "estop": False, "incidents": []}
+            r_x02 = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_x02)
+            assert r_x02["ok"] is False and r_x02["error_code"] == "STATE_EPOCH_RESET" and r_x02.get("epoch_changed") is True, f"X02 huge epoch failed: {r_x02}"
+
+            # 5) Circular payload safety (no RecursionError / hang)
+            cyc: dict = {"reason": "CYC_EVT"}
+            cyc["self"] = cyc
+            k_cyc = {"k": 0}
+            r_cyc = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {}, lambda _c: {"ok": True},
+                world_snapshot_fn=lambda: (k_cyc.update({"k": k_cyc["k"] + 1}) or {"epoch": 1, "estop": False, "incidents": [] if k_cyc["k"] <= 2 else [cyc]}),
+            )
+            assert r_cyc["ok"] is False and r_cyc["error_code"] == "CRITICAL_INCIDENT_DETECTED", f"circular event failed: {r_cyc}"
+            return "17/25层深嵌套无截断比对 + Phase0 瞬态事件留痕(W04/A02) + 间歇缺 epoch 保活(A04/R04) + 10**4300 超长代次零 ValueError + 自循环载荷免疫"
+        run_test("H27", "深层事件无截断比对 + 首次瞬态事件留痕 + 间歇缺代次保活 + 4301位代次回归", h27)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:

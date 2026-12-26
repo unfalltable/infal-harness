@@ -70,26 +70,104 @@ def _extract_snapshot_epoch(snap: Optional[Dict[str, Any]]) -> Optional[Any]:
     return None
 
 
-def _safe_jsonable(obj: Any, _depth: int = 0) -> Any:
+def _safe_jsonable(obj: Any) -> Any:
     """
-    Recursively convert objects into JSON-safe values without triggering CPython's
-    `sys.set_int_max_str_digits` (4300-digit) ValueError on arbitrary-precision ints.
+    Iteratively convert objects into JSON-safe values without arbitrary depth truncation
+    and without triggering CPython's `sys.set_int_max_str_digits` (4300-digit) ValueError
+    on arbitrary-precision ints. Handles arbitrarily deep nesting and protects against cycles.
     """
-    if _depth > 16:
-        return "<depth_limit>"
-    if isinstance(obj, bool) or obj is None or isinstance(obj, (str, float)):
-        return obj
-    if isinstance(obj, int):
-        # 2**14000 is ~4214 decimal digits, safely below CPython's 4300-digit decimal limit;
-        # base-16 `hex()` is O(N) and never subject to decimal conversion limits.
-        if obj.bit_length() <= 14000:
-            return obj
-        return f"__huge_int__:{hex(obj)}"
-    if isinstance(obj, dict):
-        return {str(_safe_jsonable(k, _depth + 1)): _safe_jsonable(v, _depth + 1) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_safe_jsonable(x, _depth + 1) for x in obj]
-    return str(obj)
+    def _atom(val: Any) -> Any:
+        if isinstance(val, bool) or val is None or isinstance(val, (str, float)):
+            return val
+        if isinstance(val, int):
+            # 2**14000 is ~4214 decimal digits, safely below CPython's 4300-digit decimal limit;
+            # base-16 `hex()` is O(N) and never subject to decimal conversion limits.
+            if val.bit_length() <= 14000:
+                return val
+            return f"__huge_int__:{hex(val)}"
+        return str(val)
+
+    if not isinstance(obj, (dict, list, tuple)):
+        return _atom(obj)
+
+    root_holder: List[Any] = [None]
+    # Stack items: (mode, node, setter_fn)
+    # mode == 0: enter container; mode == 1: exit container (remove from active_ids)
+    active_ids: set = set()
+    stack: List[Tuple[int, Any, Any]] = [(0, obj, lambda v: root_holder.__setitem__(0, v))]
+    while stack:
+        mode, node, setter = stack.pop()
+        if mode == 1:
+            active_ids.discard(node)
+            continue
+        if not isinstance(node, (dict, list, tuple)):
+            setter(_atom(node))
+            continue
+        oid = id(node)
+        if oid in active_ids:
+            setter("<cycle>")
+            continue
+        active_ids.add(oid)
+        stack.append((1, oid, None))
+        if isinstance(node, dict):
+            out_dict: Dict[str, Any] = {}
+            setter(out_dict)
+            items = list(node.items())
+            for k, v in reversed(items):
+                k_safe = str(_atom(k)) if not isinstance(k, (dict, list, tuple)) else str(type(k).__name__)
+                if isinstance(v, (dict, list, tuple)):
+                    stack.append((0, v, lambda val, _d=out_dict, _k=k_safe: _d.__setitem__(_k, val)))
+                else:
+                    out_dict[k_safe] = _atom(v)
+        else:
+            out_list: List[Any] = [None] * len(node)
+            setter(out_list)
+            for i in range(len(node) - 1, -1, -1):
+                elem = node[i]
+                if isinstance(elem, (dict, list, tuple)):
+                    stack.append((0, elem, lambda val, _l=out_list, _i=i: _l.__setitem__(_i, val)))
+                else:
+                    out_list[i] = _atom(elem)
+    return root_holder[0]
+
+
+def _fmt_epoch(val: Any) -> str:
+    """Safely format epoch values (including >4300-digit ints) for audit strings without ValueError."""
+    if isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > 14000:
+        return f"__huge_int__:{hex(val)}"
+    return str(_safe_jsonable(val))
+
+
+def _canonical_serialize_iterative(obj: Any) -> str:
+    """Recursion-safe canonical string fallback if `json.dumps` ever hits C recursion depth."""
+    parts: List[str] = []
+    # Tokens: ("val", x) | ("raw", s)
+    stack: List[Tuple[str, Any]] = [("val", obj)]
+    while stack:
+        kind, item = stack.pop()
+        if kind == "raw":
+            parts.append(item)
+            continue
+        if isinstance(item, dict):
+            parts.append("{")
+            keys = sorted(item.keys())
+            stack.append(("raw", "}"))
+            for idx in range(len(keys) - 1, -1, -1):
+                k = keys[idx]
+                stack.append(("val", item[k]))
+                stack.append(("raw", f"{json.dumps(k, ensure_ascii=False)}:"))
+                if idx > 0:
+                    stack.append(("raw", ","))
+        elif isinstance(item, list):
+            parts.append("[")
+            stack.append(("raw", "]"))
+            for idx in range(len(item) - 1, -1, -1):
+                stack.append(("val", item[idx]))
+                if idx > 0:
+                    stack.append(("raw", ","))
+        else:
+            parts.append(json.dumps(item, ensure_ascii=False, default=str))
+    return "".join(parts)
 
 
 def _format_incident_reason(evt: Any) -> str:
@@ -131,10 +209,13 @@ def _collect_ordered_incidents(
 
 
 def _canonical_event_key(evt: Any) -> str:
+    safe = _safe_jsonable(evt)
     try:
-        return json.dumps(_safe_jsonable(evt), ensure_ascii=False, sort_keys=True, default=str)
+        return json.dumps(safe, ensure_ascii=False, sort_keys=True, default=str)
+    except RecursionError:
+        return _canonical_serialize_iterative(safe)
     except Exception:
-        return str(_safe_jsonable(evt))
+        return str(safe)
 
 
 def _extract_incident_streams(
@@ -372,6 +453,24 @@ class ExecutionGuardPipeline:
             }
 
         pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else {}
+        p0_epoch = _extract_snapshot_epoch(pre_snap)
+        p0_incidents = _extract_incident_streams(pre_snap, incident_extractor=self.incident_extractor)
+        p0_base_epoch = _extract_snapshot_epoch(baseline_snapshot) if isinstance(baseline_snapshot, dict) else None
+        p0_base_incidents = (
+            _extract_incident_streams(baseline_snapshot, incident_extractor=self.incident_extractor)
+            if isinstance(baseline_snapshot, dict)
+            else None
+        )
+        p0_ep_changed = (
+            p0_base_epoch is not None and p0_epoch is not None and p0_epoch != p0_base_epoch
+        )
+        p0_new_inc: List[Tuple[str, Any]] = []
+        if p0_base_incidents is not None:
+            p0_new_inc = (
+                [(sn, ri) for sn, items in p0_incidents.items() for _, ri in items]
+                if p0_ep_changed
+                else _detect_new_incidents(p0_base_incidents, p0_incidents)
+            )
         if is_world_estopped(pre_snap, state_inspector=self.state_inspector) or (
             isinstance(baseline_snapshot, dict)
             and is_world_estopped(baseline_snapshot, state_inspector=self.state_inspector)
@@ -385,25 +484,14 @@ class ExecutionGuardPipeline:
                     estop_active=True,
                 )
             p0_raw_evts: List[Any] = []
-            p0_ep_changed = False
             p0_extra: List[str] = []
             if isinstance(baseline_snapshot, dict):
-                b_ep0 = _extract_snapshot_epoch(baseline_snapshot)
-                s_ep0 = _extract_snapshot_epoch(pre_snap)
-                p0_ep_changed = (b_ep0 is not None and s_ep0 is not None and s_ep0 != b_ep0)
-                b_inc0 = _extract_incident_streams(baseline_snapshot, incident_extractor=self.incident_extractor)
-                s_inc0 = _extract_incident_streams(pre_snap, incident_extractor=self.incident_extractor)
-                p0_new = (
-                    [(sn, ri) for sn, items in s_inc0.items() for _, ri in items]
-                    if p0_ep_changed
-                    else _detect_new_incidents(b_inc0, s_inc0)
-                )
-                if p0_new:
-                    p0_raw_evts, p0_reasons = _collect_ordered_incidents(p0_new)
+                if p0_new_inc:
+                    p0_raw_evts, p0_reasons = _collect_ordered_incidents(p0_new_inc)
                     if p0_reasons:
                         p0_extra.append(f"并发异常事件 ({' | '.join(p0_reasons)})")
                 if p0_ep_changed:
-                    p0_extra.append(f"系统重置 epoch {b_ep0}→{s_ep0}")
+                    p0_extra.append(f"系统重置 epoch {_fmt_epoch(p0_base_epoch)}→{_fmt_epoch(p0_epoch)}")
             p0_suf = f"（{'；'.join(p0_extra)}）" if p0_extra else ""
             msg = f"ESTOP_LATCHED: 目标系统当前处于急停/安全锁存态{p0_suf}，未经显式复位禁止执行任何操作！"
             stages.append({
@@ -514,24 +602,49 @@ class ExecutionGuardPipeline:
 
         # Phase 2 & 3: Execute + Built-in E-Stop/Incident Audit + Closed-Loop Post-Verification + Bounded Auto-Retry
         live_pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else pre_snap
+        live_epoch = _extract_snapshot_epoch(live_pre_snap)
+        live_incidents = _extract_incident_streams(live_pre_snap, incident_extractor=self.incident_extractor)
         if isinstance(baseline_snapshot, dict):
-            base_epoch = _extract_snapshot_epoch(baseline_snapshot)
-            base_incidents = _extract_incident_streams(baseline_snapshot, incident_extractor=self.incident_extractor)
-            live_epoch = _extract_snapshot_epoch(live_pre_snap)
-            pre_epoch_changed = (
+            base_epoch = p0_base_epoch
+            base_incidents = p0_base_incidents if p0_base_incidents is not None else {}
+            live_ep_changed_base = (
                 base_epoch is not None
                 and live_epoch is not None
                 and live_epoch != base_epoch
             )
-            live_incidents = _extract_incident_streams(live_pre_snap, incident_extractor=self.incident_extractor)
-            if pre_epoch_changed:
-                pre_new_inc = [
+            live_ep_changed_p0 = (
+                p0_epoch is not None
+                and live_epoch is not None
+                and live_epoch != p0_epoch
+            )
+            pre_epoch_changed = p0_ep_changed or live_ep_changed_base or live_ep_changed_p0
+            pre_from_ep = base_epoch if (p0_ep_changed or live_ep_changed_base) else p0_epoch
+            pre_to_ep = live_epoch if (live_ep_changed_base or live_ep_changed_p0) else p0_epoch
+            # Retain transient incidents already observed at Phase 0 `pre_snap` even if cleared by `live_pre_snap`!
+            pre_new_inc: List[Tuple[str, Any]] = list(p0_new_inc)
+            if live_ep_changed_base or live_ep_changed_p0:
+                live_new_inc = [
                     (stream_name, raw_item)
                     for stream_name, items in live_incidents.items()
                     for _, raw_item in items
                 ]
             else:
-                pre_new_inc = _detect_new_incidents(base_incidents, live_incidents)
+                live_new_inc = _detect_new_incidents(base_incidents, live_incidents)
+                p0_to_live_inc = _detect_new_incidents(p0_incidents, live_incidents)
+                if p0_to_live_inc:
+                    seen_l = {(sn, _canonical_event_key(ev)) for sn, ev in live_new_inc}
+                    for sn, ev in p0_to_live_inc:
+                        ck = (sn, _canonical_event_key(ev))
+                        if ck not in seen_l:
+                            seen_l.add(ck)
+                            live_new_inc.append((sn, ev))
+            if live_new_inc:
+                seen_p = {(sn, _canonical_event_key(ev)) for sn, ev in pre_new_inc}
+                for sn, ev in live_new_inc:
+                    ck = (sn, _canonical_event_key(ev))
+                    if ck not in seen_p:
+                        seen_p.add(ck)
+                        pre_new_inc.append((sn, ev))
             pre_raw_evts, pre_inc_reasons = _collect_ordered_incidents(pre_new_inc) if pre_new_inc else ([], [])
             if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or is_world_estopped(
                 live_pre_snap, state_inspector=self.state_inspector
@@ -540,7 +653,7 @@ class ExecutionGuardPipeline:
                 if pre_inc_reasons:
                     extra_p.append(f"并发异常事件 ({' | '.join(pre_inc_reasons)})")
                 if pre_epoch_changed:
-                    extra_p.append(f"系统重置 epoch {base_epoch}→{live_epoch}")
+                    extra_p.append(f"系统重置 epoch {_fmt_epoch(pre_from_ep)}→{_fmt_epoch(pre_to_ep)}")
                 suf_p = f"（{'；'.join(extra_p)}）" if extra_p else ""
                 msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到急停锁存或抢占取消{suf_p}，已零执行中止！"
                 stages.append({
@@ -568,7 +681,7 @@ class ExecutionGuardPipeline:
             if pre_new_inc:
                 joined_pre = " | ".join(pre_inc_reasons) if pre_inc_reasons else "UNEXPECTED_CRITICAL_INCIDENT"
                 ep_note_pre = (
-                    f"；且预检期间系统发生重置 epoch {base_epoch}→{live_epoch}"
+                    f"；且预检期间系统发生重置 epoch {_fmt_epoch(pre_from_ep)}→{_fmt_epoch(pre_to_ep)}"
                     if pre_epoch_changed
                     else ""
                 )
@@ -598,7 +711,7 @@ class ExecutionGuardPipeline:
             if pre_epoch_changed:
                 msg = (
                     f"STATE_EPOCH_RESET: 执行前连续基线核验检测到目标系统状态在决策后被重置 "
-                    f"(epoch {base_epoch} → {live_epoch})，已零执行中止！"
+                    f"(epoch {_fmt_epoch(pre_from_ep)} → {_fmt_epoch(pre_to_ep)})，已零执行中止！"
                 )
                 stages.append({
                     "name": "🚨 执行前状态代次重置中止 (STATE_EPOCH_RESET)",
@@ -619,17 +732,16 @@ class ExecutionGuardPipeline:
                     "execution": None,
                 }
             # Preserve BOTH live_pre_snap AND baseline_snapshot independently so an incomplete
-            # baseline_snapshot (e.g. missing `epoch`) NEVER erases live_pre_snap's epoch or
-            # masks cleared-and-reappeared events!
+            # snapshot (e.g. missing `epoch`) NEVER erases a known epoch or masks reappeared events!
             pre_snap = baseline_snapshot
-            live_pre_epoch = live_epoch
+            live_pre_epoch = live_epoch if live_epoch is not None else (p0_epoch if p0_epoch is not None else base_epoch)
             live_pre_incidents = live_incidents
             extra_base_epoch = base_epoch
             extra_base_incidents: Optional[Dict[str, List[Tuple[str, Any]]]] = base_incidents
         else:
             pre_snap = live_pre_snap
-            live_pre_epoch = _extract_snapshot_epoch(live_pre_snap)
-            live_pre_incidents = _extract_incident_streams(live_pre_snap, incident_extractor=self.incident_extractor)
+            live_pre_epoch = live_epoch if live_epoch is not None else p0_epoch
+            live_pre_incidents = live_incidents
             extra_base_epoch = None
             extra_base_incidents = None
         retries_done = 0
@@ -669,7 +781,7 @@ class ExecutionGuardPipeline:
                 if retry_reasons:
                     retry_extra.append(f"并发异常事件 ({' | '.join(retry_reasons)})")
                 if retry_ep_changed:
-                    retry_extra.append(f"系统重置 epoch {live_pre_epoch}→{retry_iter_ep}")
+                    retry_extra.append(f"系统重置 epoch {_fmt_epoch(live_pre_epoch)}→{_fmt_epoch(retry_iter_ep)}")
                 extra_s = f"；{'；'.join(retry_extra)}" if retry_extra else ""
                 msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到急停锁存或抢占取消 ({reason_txt}{extra_s})，已零执行中止！"
                 stages.append({
@@ -696,7 +808,7 @@ class ExecutionGuardPipeline:
                 return res_pre_e
             if retries_done > 0 and retry_raw_evts:
                 joined_rr = " | ".join(retry_reasons) if retry_reasons else "UNEXPECTED_CRITICAL_INCIDENT"
-                ep_rr = f"；且重试前系统发生重置 epoch {live_pre_epoch}→{retry_iter_ep}" if retry_ep_changed else ""
+                ep_rr = f"；且重试前系统发生重置 epoch {_fmt_epoch(live_pre_epoch)}→{_fmt_epoch(retry_iter_ep)}" if retry_ep_changed else ""
                 inc_code = self.incident_error_code
                 msg = f"{inc_code}: 重试前状态核验检测到新增严重异常事件 ({joined_rr}{ep_rr})，已中止重试！"
                 stages.append({
@@ -723,7 +835,7 @@ class ExecutionGuardPipeline:
             if retries_done > 0 and retry_ep_changed:
                 msg = (
                     f"STATE_EPOCH_RESET: 重试前检测到目标系统状态发生重置 "
-                    f"(epoch {live_pre_epoch} → {retry_iter_ep})，已中止重试！"
+                    f"(epoch {_fmt_epoch(live_pre_epoch)} → {_fmt_epoch(retry_iter_ep)})，已中止重试！"
                 )
                 stages.append({
                     "name": "🚨 重试前状态代次重置中止 (STATE_EPOCH_RESET)",
@@ -745,7 +857,8 @@ class ExecutionGuardPipeline:
                 }
             if retries_done > 0:
                 pre_snap = iter_snap
-                live_pre_epoch = retry_iter_ep
+                if retry_iter_ep is not None:
+                    live_pre_epoch = retry_iter_ep
                 live_pre_incidents = _extract_incident_streams(iter_snap, incident_extractor=self.incident_extractor)
                 extra_base_epoch = None
                 extra_base_incidents = None
@@ -795,7 +908,7 @@ class ExecutionGuardPipeline:
                 if incident_reasons:
                     extra_parts.append(f"并发异常事件 ({' | '.join(incident_reasons)})")
                 if epoch_changed:
-                    extra_parts.append(f"系统重置 epoch {from_epoch}→{post_epoch}")
+                    extra_parts.append(f"系统重置 epoch {_fmt_epoch(from_epoch)}→{_fmt_epoch(post_epoch)}")
                 suffix = f"（{'；'.join(extra_parts)}）" if extra_parts else ""
                 msg = f"ABORT_ESTOP_ACTIVE: 执行期间触发急停锁存或强制抢占取消{suffix}，已中止后续动作并拒绝上报成功！"
                 if orig_err:
@@ -826,7 +939,7 @@ class ExecutionGuardPipeline:
             if new_incidents:
                 joined_reasons = " | ".join(incident_reasons) if incident_reasons else "UNEXPECTED_CRITICAL_INCIDENT"
                 epoch_note = (
-                    f"；且执行期间系统发生重置 epoch {from_epoch}→{post_epoch}"
+                    f"；且执行期间系统发生重置 epoch {_fmt_epoch(from_epoch)}→{_fmt_epoch(post_epoch)}"
                     if epoch_changed
                     else ""
                 )
@@ -857,7 +970,7 @@ class ExecutionGuardPipeline:
             if epoch_changed:
                 msg = (
                     f"STATE_EPOCH_RESET: 执行期间检测到目标系统状态发生重置 "
-                    f"(epoch {from_epoch} → {post_epoch})，已中止在途任务并拒绝虚假上报成功！"
+                    f"(epoch {_fmt_epoch(from_epoch)} → {_fmt_epoch(post_epoch)})，已中止在途任务并拒绝虚假上报成功！"
                 )
                 stages.append({
                     "name": "🚨 运行中状态代次重置中止 (STATE_EPOCH_RESET)",
@@ -933,7 +1046,8 @@ class ExecutionGuardPipeline:
 
             if allow_retry:
                 retries_done += 1
-                live_pre_epoch = post_epoch
+                if post_epoch is not None:
+                    live_pre_epoch = post_epoch
                 live_pre_incidents = post_incidents
                 if self._before_retry is not None:
                     self._before_retry(context, failed_v, retries_done)
