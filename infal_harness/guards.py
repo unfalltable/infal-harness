@@ -81,7 +81,9 @@ def _format_incident_reason(evt: Any) -> str:
 def _incident_sort_key(idx: int, evt: Any) -> Tuple[int, Union[int, float], int]:
     if isinstance(evt, dict):
         seq = evt.get("seq")
-        if isinstance(seq, (int, float)) and not isinstance(seq, bool) and math.isfinite(seq):
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            return (0, seq, idx)
+        if isinstance(seq, float) and math.isfinite(seq):
             return (0, seq, idx)
     return (1, idx, idx)
 
@@ -319,6 +321,7 @@ class ExecutionGuardPipeline:
         utterance: Optional[str] = None,
         resolved_intent: Optional[Dict[str, Any]] = None,
         known_entities: Optional[Sequence[Dict[str, Any]]] = None,
+        baseline_snapshot: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         stages: List[Dict[str, Any]] = []
 
@@ -344,7 +347,10 @@ class ExecutionGuardPipeline:
             }
 
         pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else {}
-        if is_world_estopped(pre_snap, state_inspector=self.state_inspector):
+        if is_world_estopped(pre_snap, state_inspector=self.state_inspector) or (
+            isinstance(baseline_snapshot, dict)
+            and is_world_estopped(baseline_snapshot, state_inspector=self.state_inspector)
+        ):
             gov_verdict = None
             if self.governance is not None:
                 gov_verdict = self.governance.decide_retry(
@@ -456,14 +462,120 @@ class ExecutionGuardPipeline:
                 }
 
         # Phase 2 & 3: Execute + Built-in E-Stop/Incident Audit + Closed-Loop Post-Verification + Bounded Auto-Retry
-        pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else pre_snap
-        pre_epoch = _extract_snapshot_epoch(pre_snap)
-        pre_incidents = _extract_incident_streams(pre_snap, incident_extractor=self.incident_extractor)
+        live_pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else pre_snap
+        if isinstance(baseline_snapshot, dict):
+            base_epoch = _extract_snapshot_epoch(baseline_snapshot)
+            base_incidents = _extract_incident_streams(baseline_snapshot, incident_extractor=self.incident_extractor)
+            live_epoch = _extract_snapshot_epoch(live_pre_snap)
+            pre_epoch_changed = (
+                base_epoch is not None
+                and live_epoch is not None
+                and live_epoch != base_epoch
+            )
+            live_incidents = _extract_incident_streams(live_pre_snap, incident_extractor=self.incident_extractor)
+            if pre_epoch_changed:
+                pre_new_inc = [
+                    (stream_name, raw_item)
+                    for stream_name, items in live_incidents.items()
+                    for _, raw_item in items
+                ]
+            else:
+                pre_new_inc = _detect_new_incidents(base_incidents, live_incidents)
+            pre_raw_evts, pre_inc_reasons = _collect_ordered_incidents(pre_new_inc) if pre_new_inc else ([], [])
+            if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or is_world_estopped(
+                live_pre_snap, state_inspector=self.state_inspector
+            ):
+                extra_p: List[str] = []
+                if pre_inc_reasons:
+                    extra_p.append(f"并发异常事件 ({' | '.join(pre_inc_reasons)})")
+                if pre_epoch_changed:
+                    extra_p.append(f"系统重置 epoch {base_epoch}→{live_epoch}")
+                suf_p = f"（{'；'.join(extra_p)}）" if extra_p else ""
+                msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到急停锁存或抢占取消{suf_p}，已零执行中止！"
+                stages.append({
+                    "name": "🛑 运行前急停锁存门禁 (ABORT_ESTOP_ACTIVE)",
+                    "ok": False,
+                    "ms": 0.0,
+                    "code": "ABORT_ESTOP_ACTIVE",
+                    "detail": msg,
+                })
+                res_p: Dict[str, Any] = {
+                    "ok": False,
+                    "blocked": True,
+                    "runtime_estop_triggered": True,
+                    "error_code": "ABORT_ESTOP_ACTIVE",
+                    "error": msg,
+                    "stages": stages,
+                    "retries": 0,
+                    "execution": None,
+                }
+                if pre_raw_evts:
+                    res_p["new_incidents"] = pre_raw_evts
+                if pre_epoch_changed:
+                    res_p["epoch_changed"] = True
+                return res_p
+            if pre_new_inc:
+                joined_pre = " | ".join(pre_inc_reasons) if pre_inc_reasons else "UNEXPECTED_CRITICAL_INCIDENT"
+                ep_note_pre = (
+                    f"；且预检期间系统发生重置 epoch {base_epoch}→{live_epoch}"
+                    if pre_epoch_changed
+                    else ""
+                )
+                inc_code = self.incident_error_code
+                msg = f"{inc_code}: 执行前连续基线核验检测到决策后新增严重异常事件 ({joined_pre}{ep_note_pre})，已零执行中止！"
+                stages.append({
+                    "name": f"🚨 执行前基线连续性核验失败 ({inc_code})",
+                    "ok": False,
+                    "ms": 0.0,
+                    "code": inc_code,
+                    "detail": msg,
+                })
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "runtime_estop_triggered": True,
+                    "error_code": inc_code,
+                    "error": msg,
+                    "new_incidents": pre_raw_evts,
+                    "stages": stages,
+                    "retries": 0,
+                    "execution": None,
+                }
+            if pre_epoch_changed:
+                msg = (
+                    f"STATE_EPOCH_RESET: 执行前连续基线核验检测到目标系统状态在决策后被重置 "
+                    f"(epoch {base_epoch} → {live_epoch})，已零执行中止！"
+                )
+                stages.append({
+                    "name": "🚨 执行前状态代次重置中止 (STATE_EPOCH_RESET)",
+                    "ok": False,
+                    "ms": 0.0,
+                    "code": "STATE_EPOCH_RESET",
+                    "detail": msg,
+                })
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "runtime_estop_triggered": True,
+                    "error_code": "STATE_EPOCH_RESET",
+                    "error": msg,
+                    "epoch_changed": True,
+                    "stages": stages,
+                    "retries": 0,
+                    "execution": None,
+                }
+            pre_snap = baseline_snapshot
+            pre_epoch = base_epoch
+            pre_incidents = base_incidents
+        else:
+            pre_snap = live_pre_snap
+            pre_epoch = _extract_snapshot_epoch(pre_snap)
+            pre_incidents = _extract_incident_streams(pre_snap, incident_extractor=self.incident_extractor)
         retries_done = 0
         last_exec: Dict[str, Any] = {}
 
         while True:
-            iter_snap = pre_snap if retries_done == 0 else (
+            iter_snap = live_pre_snap if retries_done == 0 else (
                 world_snapshot_fn() if world_snapshot_fn is not None else {}
             )
             if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or is_world_estopped(
@@ -474,7 +586,28 @@ class ExecutionGuardPipeline:
                     if (cancel_token is not None and cancel_token.is_cancelled(expected_generation))
                     else "ESTOP_LATCHED"
                 )
-                msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到急停锁存或抢占取消 ({reason_txt})，已零执行中止！"
+                retry_extra: List[str] = []
+                retry_raw_evts: List[Any] = []
+                retry_ep_changed = False
+                if retries_done > 0:
+                    iter_ep = _extract_snapshot_epoch(iter_snap)
+                    retry_ep_changed = (
+                        pre_epoch is not None and iter_ep is not None and iter_ep != pre_epoch
+                    )
+                    iter_inc = _extract_incident_streams(iter_snap, incident_extractor=self.incident_extractor)
+                    r_new = (
+                        [(sn, ri) for sn, items in iter_inc.items() for _, ri in items]
+                        if retry_ep_changed
+                        else _detect_new_incidents(pre_incidents, iter_inc)
+                    )
+                    if r_new:
+                        retry_raw_evts, r_reasons = _collect_ordered_incidents(r_new)
+                        if r_reasons:
+                            retry_extra.append(f"并发异常事件 ({' | '.join(r_reasons)})")
+                    if retry_ep_changed:
+                        retry_extra.append(f"系统重置 epoch {pre_epoch}→{iter_ep}")
+                extra_s = f"；{'；'.join(retry_extra)}" if retry_extra else ""
+                msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到急停锁存或抢占取消 ({reason_txt}{extra_s})，已零执行中止！"
                 stages.append({
                     "name": "🛑 运行前急停锁存门禁 (ABORT_ESTOP_ACTIVE)",
                     "ok": False,
@@ -482,7 +615,7 @@ class ExecutionGuardPipeline:
                     "code": "ABORT_ESTOP_ACTIVE",
                     "detail": msg,
                 })
-                return {
+                res_pre_e: Dict[str, Any] = {
                     "ok": False,
                     "blocked": True,
                     "runtime_estop_triggered": True,
@@ -492,6 +625,11 @@ class ExecutionGuardPipeline:
                     "retries": retries_done,
                     "execution": last_exec or None,
                 }
+                if retry_raw_evts:
+                    res_pre_e["new_incidents"] = retry_raw_evts
+                if retry_ep_changed:
+                    res_pre_e["epoch_changed"] = True
+                return res_pre_e
             if retries_done > 0:
                 pre_snap = iter_snap
                 pre_epoch = _extract_snapshot_epoch(pre_snap)

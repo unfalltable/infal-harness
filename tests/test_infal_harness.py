@@ -1159,6 +1159,58 @@ def main() -> int:
             return "目的地 ID/别名错配硬拒 + 共享模糊别名歧义硬拒 + 浮点 seq 精确排序 + 急停并发重置完整保留异常事件与原因"
         run_test("H24", "目的地错配/共享别名歧义拦截 + 浮点序号排序 + 急停并发事件留痕回归", h24)
 
+        # H25: b58b Regressions — Huge arbitrary-precision int seq (10**309) zero OverflowError + Continuous baseline_snapshot TOCTOU guard
+        def h25():
+            # 1) B13: seq=10**309 and seq=10**309 - 1 MUST sort cleanly without OverflowError!
+            big = 10 ** 309
+            b13_idx = {"k": 0}
+            def snap_big_seq():
+                b13_idx["k"] += 1
+                if b13_idx["k"] <= 2:
+                    return {"epoch": 1, "estop": False, "incidents": [], "fault_events": []}
+                return {
+                    "epoch": 1,
+                    "estop": False,
+                    "incidents": [{"seq": big, "reason": "HUGE_SECOND"}],
+                    "fault_events": [{"seq": big - 1, "reason": "HUGE_FIRST"}],
+                }
+            r_big = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_big_seq)
+            assert r_big["ok"] is False and r_big["error_code"] == "CRITICAL_INCIDENT_DETECTED", f"huge seq failed: {r_big}"
+            assert r_big["error"].index("HUGE_FIRST") < r_big["error"].index("HUGE_SECOND"), f"huge seq order wrong: {r_big['error']}"
+
+            # 2) B14: seq=10**309 + concurrent E-stop MUST return structured ABORT_ESTOP_ACTIVE with incident preserved (NO OverflowError!)
+            b14_idx = {"k": 0}
+            def snap_big_estop():
+                b14_idx["k"] += 1
+                if b14_idx["k"] <= 2:
+                    return {"epoch": 1, "estop": False, "incidents": []}
+                return {"epoch": 1, "estop": True, "incidents": [{"seq": big, "reason": "HUGE_ESTOP_INC"}]}
+            r_be = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_big_estop)
+            assert r_be["ok"] is False and r_be["error_code"] == "ABORT_ESTOP_ACTIVE" and "HUGE_ESTOP_INC" in r_be["error"], f"huge seq estop failed: {r_be}"
+
+            # 3) Continuous baseline_snapshot closes TOCTOU gap: incident or reset occurring BEFORE execute_guarded starts MUST abort with 0 runner calls!
+            calls = {"n": 0}
+            baseline = {"epoch": 3, "estop": False, "incidents": []}
+            live_after_gap = {"epoch": 3, "estop": False, "incidents": [{"seq": 9, "reason": "GAP_DROP_INCIDENT"}]}
+            r_gap = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {},
+                lambda _c: (calls.update({"n": calls["n"] + 1}) or {"ok": True}),
+                world_snapshot_fn=lambda: live_after_gap,
+                baseline_snapshot=baseline,
+            )
+            assert r_gap["ok"] is False and r_gap["blocked"] is True and r_gap["error_code"] == "CRITICAL_INCIDENT_DETECTED" and calls["n"] == 0, f"baseline TOCTOU leaked incident: {r_gap}"
+
+            live_reset_gap = {"epoch": 4, "estop": False, "incidents": []}
+            r_rgap = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {},
+                lambda _c: (calls.update({"n": calls["n"] + 1}) or {"ok": True}),
+                world_snapshot_fn=lambda: live_reset_gap,
+                baseline_snapshot=baseline,
+            )
+            assert r_rgap["ok"] is False and r_rgap["blocked"] is True and r_rgap["error_code"] == "STATE_EPOCH_RESET" and calls["n"] == 0, f"baseline TOCTOU leaked reset: {r_rgap}"
+            return "10**309 超大整数序号零 OverflowError 精准排序与并发急停留痕 + 连续 baseline_snapshot 零执行堵死 TOCTOU 窗口"
+        run_test("H25", "10**309 超大整数序号无溢出排序 + 连续事务基线防 TOCTOU 回归", h25)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:
