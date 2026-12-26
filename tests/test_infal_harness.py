@@ -1211,6 +1211,74 @@ def main() -> int:
             return "10**309 超大整数序号零 OverflowError 精准排序与并发急停留痕 + 连续 baseline_snapshot 零执行堵死 TOCTOU 窗口"
         run_test("H25", "10**309 超大整数序号无溢出排序 + 连续事务基线防 TOCTOU 回归", h25)
 
+        # H26: 6fad Regressions — Partial baseline_snapshot missing `epoch` MUST NOT erase live epoch reset detection,
+        #      4301-digit int (`10**4300`) safe serialization (no ValueError), cleared-and-reappeared incident, & pre-retry incident/reset guard
+        def h26():
+            # 1) Partial baseline_snapshot (missing `epoch`) + live_pre epoch=1 -> post epoch=2 (identical breach & empty reset)
+            idx1 = {"k": 0}
+            def snap_ident():
+                idx1["k"] += 1
+                if idx1["k"] <= 2:
+                    return {"epoch": 1, "estop": False, "incidents": [{"seq": 1, "reason": "IDENTICAL_BREACH"}]}
+                return {"epoch": 2, "estop": False, "incidents": [{"seq": 1, "reason": "IDENTICAL_BREACH"}]}
+            r1 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {}, lambda _c: {"ok": True},
+                world_snapshot_fn=snap_ident,
+                baseline_snapshot={"estop": False, "incidents": [{"seq": 1, "reason": "IDENTICAL_BREACH"}]},
+            )
+            assert r1["ok"] is False and r1["error_code"] == "CRITICAL_INCIDENT_DETECTED" and r1.get("epoch_changed") is True, f"partial baseline masked breach: {r1}"
+
+            idx2 = {"k": 0}
+            def snap_empty_ep():
+                idx2["k"] += 1
+                return {"epoch": 1, "estop": False, "incidents": []} if idx2["k"] <= 2 else {"epoch": 2, "estop": False, "incidents": []}
+            r2 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {}, lambda _c: {"ok": True},
+                world_snapshot_fn=snap_empty_ep,
+                baseline_snapshot={"estop": False, "incidents": []},
+            )
+            assert r2["ok"] is False and r2["error_code"] == "STATE_EPOCH_RESET" and r2.get("epoch_changed") is True, f"partial baseline masked empty reset: {r2}"
+
+            # 2) Cleared-and-reappeared event across baseline -> live_pre ([]) -> post ([E])
+            idx3 = {"k": 0}
+            def snap_reappear():
+                idx3["k"] += 1
+                if idx3["k"] <= 2:
+                    return {"epoch": 1, "estop": False, "incidents": []}
+                return {"epoch": 1, "estop": False, "incidents": [{"seq": 1, "reason": "REAPPEARED_E"}]}
+            r3 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {}, lambda _c: {"ok": True},
+                world_snapshot_fn=snap_reappear,
+                baseline_snapshot={"epoch": 1, "estop": False, "incidents": [{"seq": 1, "reason": "REAPPEARED_E"}]},
+            )
+            assert r3["ok"] is False and r3["error_code"] == "CRITICAL_INCIDENT_DETECTED" and "REAPPEARED_E" in r3["error"], f"reappeared event missed: {r3}"
+
+            # 3) 4301-digit integer (`10**4300`) MUST NOT trigger CPython ValueError in json/repr!
+            huge4301 = 10 ** 4300
+            idx4 = {"k": 0}
+            def snap_4301():
+                idx4["k"] += 1
+                if idx4["k"] <= 2:
+                    return {"epoch": 1, "estop": False, "incidents": []}
+                return {"epoch": 1, "estop": True, "incidents": [{"seq": huge4301, "reason": "HUGE_4301_OK"}]}
+            r4 = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_4301)
+            assert r4["ok"] is False and r4["error_code"] == "ABORT_ESTOP_ACTIVE" and "HUGE_4301_OK" in r4["error"], f"4301-digit int failed: {r4}"
+
+            # 4) Pre-retry new incident or epoch reset (WITHOUT estop) during before_retry MUST stop before 2nd runner call!
+            rcalls = {"n": 0}
+            st_r = {"epoch": 1, "incidents": []}
+            pipe_r = ExecutionGuardPipeline(max_retries=1)
+            pipe_r.add_post_verifier("fail_once", lambda c, pre, post: PostVerifyResult(ok=False, should_retry=True, code="RETRY", message="retry"))
+            pipe_r.set_before_retry(lambda c, v, a: st_r.update({"epoch": 2}))
+            r5 = pipe_r.execute_guarded(
+                {},
+                lambda _c: (rcalls.update({"n": rcalls["n"] + 1}) or {"ok": True}),
+                world_snapshot_fn=lambda: {"epoch": st_r["epoch"], "estop": False, "incidents": list(st_r["incidents"])},
+            )
+            assert r5["ok"] is False and r5["error_code"] == "STATE_EPOCH_RESET" and rcalls["n"] == 1 and r5.get("epoch_changed") is True, f"pre-retry reset ran 2nd attempt: {r5} calls={rcalls['n']}"
+            return "缺 epoch 残缺基线保留实时换代检测 + 事件清空重现检测 + 4301 位整数零 ValueError 序列化 + 重试前非急停重置零二次执行"
+        run_test("H26", "残缺基线两段独立核验 + 4301 位整数安全序列化 + 重试前换代门禁回归", h26)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:
