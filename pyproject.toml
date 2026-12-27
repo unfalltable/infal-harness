@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "infal-harness"
-version = "0.1.0"
-description = "Zero-dependency upper-layer cognitive, memory, skill distillation, multi-step atomic composition, and constitutional governance harness for Infal verifiable agents and robots."
+version = "0.2.0"
+description = "Zero-dependency verifiable runtime, bounded agent memory, skill distillation, multi-step atomic composition, strict RuntimeSignal guards, and constitutional governance harness for Infal agents."
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}

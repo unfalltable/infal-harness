@@ -28,6 +28,7 @@ from infal_harness import (  # noqa: E402
     InterlockResult,
     PlanStep,
     PostVerifyResult,
+    RuntimeSignal,
     SkillScope,
     audit_no_hardcoded_literals,
 )
@@ -156,7 +157,7 @@ def main() -> int:
             )
             pipe.add_post_verifier(
                 "sync_check",
-                lambda c, pre, post: PostVerifyResult(ok=True) if post.get("synced")
+                lambda c, pre, post: PostVerifyResult(ok=True) if flaky["synced"]
                 else PostVerifyResult(ok=False, should_retry=True, code="SYNC_LAG", message="下游未落库"),
             )
 
@@ -168,8 +169,9 @@ def main() -> int:
                     flaky["synced"] = True
                 return {"ok": True}
 
-            blk = pipe.execute_guarded({"amount": 999999}, flaky_runner, world_snapshot_fn=lambda: dict(flaky))
-            rec = pipe.execute_guarded({"amount": 500}, flaky_runner, world_snapshot_fn=lambda: dict(flaky))
+            sig_fn = lambda: RuntimeSignal(halted=False, epoch=1)
+            blk = pipe.execute_guarded({"amount": 999999}, flaky_runner, signal_provider=sig_fn)
+            rec = pipe.execute_guarded({"amount": 500}, flaky_runner, signal_provider=sig_fn)
             assert (not blk["ok"]) and blk["blocked"] and rec["ok"] and rec["retries"] == 1
             print(f"[6] ExecutionGuardPipeline: unsafe blocked (code={blk['error_code']}); transient lag auto-recovered (retries={rec['retries']})")
 

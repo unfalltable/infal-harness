@@ -1,298 +1,223 @@
 #!/usr/bin/env python3
 """
-Pluggable Pre-Execute Interlocks & Post-Execute Closed-Loop Verification Pipeline (`infal_harness.guards`)
-==========================================================================================================
+Strict Runtime Execution Guard Pipeline (`infal_harness.guards`)
+================================================================
 
-Decouples the universal lifecycle safety harness from domain-specific rules:
-  1. `pre_interlocks`: Deterministic hooks evaluated BEFORE executing any Infal skill
-     (domain invariants are registered externally via `add_pre_interlock`).
-     Any interlock returning `blocked=True` aborts immediately with ZERO execution.
-  2. `runner_fn`: Executes the verified Infal skill inside the TCB sandbox.
-  3. `post_verifiers`: Closed-loop state verifiers evaluated AFTER clean execution
-     (domain telemetry / post-condition audits are registered externally via `add_post_verifier`).
-     If a verifier detects a recoverable failure (`should_retry=True`) and retries remain:
-       - Invokes optional `before_retry_fn` recovery hook;
-       - Re-executes up to `max_retries` and re-verifies;
-       - Fails HARD (`ok=False, blocked=True`) if recovery still fails — NEVER fakes success!
-  4. `state_inspector` & `incident_extractor`: Optional domain adapters for checking nested
-     device/service lockout states and extracting critical fault events from world snapshots.
+Thin, strictly-typed runtime execution shell for Infal verifiable agents:
+  1. `RuntimeSignal` Contract:
+     Adapters report minimal strongly-typed status signals (`halted: bool`, `epoch: int64`,
+     `incident_tokens: tuple[str, ...]`). Any malformed/unstructured payload (cycles,
+     >64-bit ints, non-bool halt flags, nested dicts) fails closed immediately with
+     `ADAPTER_CONTRACT_VIOLATION` and ZERO execution.
+  2. `ExecutionCancelToken`:
+     Thread-safe monotonic preemption token that immediately kills active `infal` subprocesses.
+  3. Multiset Incident & Epoch Continuity:
+     - Tracks exact multiset counts (`Counter`) across `baseline_signal -> pre_signal ->
+       live_pre_signal -> post_signal -> retry`, preserving duplicate occurrences and
+       Phase-0 transient incidents even if cleared before execution.
+     - Detects epoch resets cleanly and reports all tokens in the new epoch.
+  4. Pluggable Pre-Interlocks, Closed-Loop Post-Verifiers, & Governance-Bounded Auto-Retry.
 """
 
 from __future__ import annotations
 
-import json
-import math
+import collections
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from .clarification import ClarificationVerdict, IntentAction, IntentClarificationGate
+from .decision_gate import DecisionGate, DecisionVerdict, IntentAction
+
+INT64_MIN = -(1 << 63)
+INT64_MAX = (1 << 63) - 1
+MAX_INCIDENT_TOKENS = 256
+MAX_INCIDENT_TOKEN_LEN = 256
+MAX_REASON_LEN = 512
+
+ALLOWED_SIGNAL_KEYS = frozenset({"halted", "epoch", "incident_tokens", "reason"})
 
 
-StateInspectorFn = Callable[[Optional[Dict[str, Any]]], bool]
-IncidentExtractorFn = Callable[[Optional[Dict[str, Any]]], Union[Sequence[Any], Dict[str, Sequence[Any]]]]
-
-
-def is_world_estopped(
-    snap: Optional[Dict[str, Any]],
-    *,
-    state_inspector: Optional[StateInspectorFn] = None,
-) -> bool:
+@dataclass(frozen=True)
+class RuntimeSignal:
     """
-    Return True if a Tier-0 world snapshot reports an active latched E-stop/halt/lockout state.
-    Core inspects ALL generic top-level keys independently (`estop`, `halted`, `locked_out`,
-    `halt_mode`, `estop_mode`, `estopMode`) so an inactive value on one key never masks an active
-    stop mode on another; domain-nested schemas plug in via `state_inspector`.
+    Minimal strictly-typed runtime status signal crossing the adapter -> harness boundary.
+    Domain adapters own raw telemetry parsing and event ID assignment.
     """
-    if isinstance(snap, dict):
-        if bool(snap.get("estop")) or bool(snap.get("halted")) or bool(snap.get("locked_out")):
-            return True
-        active_modes = ("HOLD_BRAKE", "TORQUE_OFF", "LOCKED", "HALTED", "EMERGENCY_STOP")
-        for key in ("halt_mode", "estop_mode", "estopMode"):
-            mode = str(snap.get(key) or "").strip().upper()
-            if mode in active_modes:
-                return True
-    if state_inspector is not None:
-        return bool(state_inspector(snap))
-    return False
+    halted: bool = False
+    epoch: int = 0
+    incident_tokens: Tuple[str, ...] = ()
+    reason: str = ""
 
 
-def _extract_snapshot_epoch(snap: Optional[Dict[str, Any]]) -> Optional[Any]:
-    """Extract optional monotonic state/reset epoch from a world snapshot."""
-    if not isinstance(snap, dict):
-        return None
-    for key in ("epoch", "state_epoch", "reset_epoch", "session_epoch"):
-        val = snap.get(key)
-        if val is not None and val != "":
-            return val
-    return None
+SignalInput = Union[RuntimeSignal, Dict[str, Any]]
+SignalProviderFn = Callable[[], SignalInput]
 
 
-def _safe_jsonable(obj: Any) -> Any:
+def validate_runtime_signal(raw: Any) -> Tuple[Optional[RuntimeSignal], Optional[str]]:
     """
-    Iteratively convert objects into JSON-safe values without arbitrary depth truncation
-    and without triggering CPython's `sys.set_int_max_str_digits` (4300-digit) ValueError
-    on arbitrary-precision ints. Handles arbitrarily deep nesting and protects against cycles.
+    Validate a `RuntimeSignal` or flat contract dict against the strict v0.2.0 schema.
+    Returns `(RuntimeSignal, None)` on success or `(None, error_message)` on violation.
+    NEVER calls `repr()` or `str()` on untrusted ints or arbitrary objects.
     """
-    def _atom(val: Any) -> Any:
-        if isinstance(val, bool) or val is None or isinstance(val, (str, float)):
-            return val
-        if isinstance(val, int):
-            # 2**14000 is ~4214 decimal digits, safely below CPython's 4300-digit decimal limit;
-            # base-16 `hex()` is O(N) and never subject to decimal conversion limits.
-            if val.bit_length() <= 14000:
-                return val
-            return f"__huge_int__:{hex(val)}"
-        return str(val)
+    if isinstance(raw, RuntimeSignal):
+        halted = raw.halted
+        epoch = raw.epoch
+        raw_tokens = raw.incident_tokens
+        reason = raw.reason
+    elif isinstance(raw, dict):
+        unknown_keys = [k for k in raw.keys() if not isinstance(k, str) or k not in ALLOWED_SIGNAL_KEYS]
+        if unknown_keys:
+            return (
+                None,
+                f"ADAPTER_CONTRACT_VIOLATION: RuntimeSignal 包含契约外字段 (count={len(unknown_keys)})，请由适配器清洗为标准字段 {sorted(ALLOWED_SIGNAL_KEYS)}",
+            )
+        if "halted" not in raw:
+            return None, "ADAPTER_CONTRACT_VIOLATION: RuntimeSignal 字典缺少必填布尔字段 'halted'"
+        halted = raw["halted"]
+        epoch = raw.get("epoch", 0)
+        raw_tokens = raw.get("incident_tokens", ())
+        reason = raw.get("reason", "")
+    else:
+        return (
+            None,
+            f"ADAPTER_CONTRACT_VIOLATION: RuntimeSignal 必须为 RuntimeSignal 实例或平面字典 (type={type(raw).__name__})",
+        )
 
-    if not isinstance(obj, (dict, list, tuple)):
-        return _atom(obj)
+    if not isinstance(halted, bool):
+        return (
+            None,
+            f"ADAPTER_CONTRACT_VIOLATION: halted 必须为严格 bool (type={type(halted).__name__})",
+        )
 
-    root_holder: List[Any] = [None]
-    # Stack items: (mode, node, setter_fn)
-    # mode == 0: enter container; mode == 1: exit container (remove from active_ids)
-    active_ids: set = set()
-    stack: List[Tuple[int, Any, Any]] = [(0, obj, lambda v: root_holder.__setitem__(0, v))]
-    while stack:
-        mode, node, setter = stack.pop()
-        if mode == 1:
-            active_ids.discard(node)
-            continue
-        if not isinstance(node, (dict, list, tuple)):
-            setter(_atom(node))
-            continue
-        oid = id(node)
-        if oid in active_ids:
-            setter("<cycle>")
-            continue
-        active_ids.add(oid)
-        stack.append((1, oid, None))
-        if isinstance(node, dict):
-            out_dict: Dict[str, Any] = {}
-            setter(out_dict)
-            items = list(node.items())
-            for k, v in reversed(items):
-                k_safe = str(_atom(k)) if not isinstance(k, (dict, list, tuple)) else str(type(k).__name__)
-                if isinstance(v, (dict, list, tuple)):
-                    stack.append((0, v, lambda val, _d=out_dict, _k=k_safe: _d.__setitem__(_k, val)))
-                else:
-                    out_dict[k_safe] = _atom(v)
-        else:
-            out_list: List[Any] = [None] * len(node)
-            setter(out_list)
-            for i in range(len(node) - 1, -1, -1):
-                elem = node[i]
-                if isinstance(elem, (dict, list, tuple)):
-                    stack.append((0, elem, lambda val, _l=out_list, _i=i: _l.__setitem__(_i, val)))
-                else:
-                    out_list[i] = _atom(elem)
-    return root_holder[0]
+    if isinstance(epoch, bool) or not isinstance(epoch, int):
+        return (
+            None,
+            f"ADAPTER_CONTRACT_VIOLATION: epoch 必须为严格 64 位整数 (type={type(epoch).__name__})",
+        )
+    if epoch < INT64_MIN or epoch > INT64_MAX:
+        return (
+            None,
+            f"ADAPTER_CONTRACT_VIOLATION: epoch 超出 64 位有符号整数契约范围 (bits={epoch.bit_length()})",
+        )
 
+    if not isinstance(raw_tokens, (list, tuple)):
+        return (
+            None,
+            f"ADAPTER_CONTRACT_VIOLATION: incident_tokens 必须为字符串列表或元组 (type={type(raw_tokens).__name__})",
+        )
+    if len(raw_tokens) > MAX_INCIDENT_TOKENS:
+        return (
+            None,
+            f"ADAPTER_CONTRACT_VIOLATION: incident_tokens 数量 ({len(raw_tokens)}) 超出契约上限 {MAX_INCIDENT_TOKENS}",
+        )
+    clean_tokens: List[str] = []
+    for idx, tok in enumerate(raw_tokens):
+        if not isinstance(tok, str) or not tok.strip() or len(tok) > MAX_INCIDENT_TOKEN_LEN:
+            return (
+                None,
+                f"ADAPTER_CONTRACT_VIOLATION: incident_tokens[{idx}] 必须为非空短字符串 (<= {MAX_INCIDENT_TOKEN_LEN} chars, type={type(tok).__name__})",
+            )
+        clean_tokens.append(tok)
 
-def _fmt_epoch(val: Any) -> str:
-    """Safely format epoch values (including >4300-digit ints) for audit strings without ValueError."""
-    if isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > 14000:
-        return f"__huge_int__:{hex(val)}"
-    return str(_safe_jsonable(val))
+    if not isinstance(reason, str) or len(reason) > MAX_REASON_LEN:
+        return (
+            None,
+            f"ADAPTER_CONTRACT_VIOLATION: reason 必须为短字符串 (<= {MAX_REASON_LEN} chars, type={type(reason).__name__})",
+        )
 
-
-def _canonical_serialize_iterative(obj: Any) -> str:
-    """Recursion-safe canonical string fallback if `json.dumps` ever hits C recursion depth."""
-    parts: List[str] = []
-    # Tokens: ("val", x) | ("raw", s)
-    stack: List[Tuple[str, Any]] = [("val", obj)]
-    while stack:
-        kind, item = stack.pop()
-        if kind == "raw":
-            parts.append(item)
-            continue
-        if isinstance(item, dict):
-            parts.append("{")
-            keys = sorted(item.keys())
-            stack.append(("raw", "}"))
-            for idx in range(len(keys) - 1, -1, -1):
-                k = keys[idx]
-                stack.append(("val", item[k]))
-                stack.append(("raw", f"{json.dumps(k, ensure_ascii=False)}:"))
-                if idx > 0:
-                    stack.append(("raw", ","))
-        elif isinstance(item, list):
-            parts.append("[")
-            stack.append(("raw", "]"))
-            for idx in range(len(item) - 1, -1, -1):
-                stack.append(("val", item[idx]))
-                if idx > 0:
-                    stack.append(("raw", ","))
-        else:
-            parts.append(json.dumps(item, ensure_ascii=False, default=str))
-    return "".join(parts)
+    return RuntimeSignal(
+        halted=halted,
+        epoch=epoch,
+        incident_tokens=tuple(clean_tokens),
+        reason=reason,
+    ), None
 
 
-def _format_incident_reason(evt: Any) -> str:
-    if isinstance(evt, dict):
-        raw = evt.get("reason") or evt.get("code")
-        if raw is not None:
-            return str(_safe_jsonable(raw))
-        return json.dumps(_safe_jsonable(evt), ensure_ascii=False, sort_keys=True, default=str)
-    if evt is not None:
-        return str(_safe_jsonable(evt))
-    return "UNEXPECTED_CRITICAL_INCIDENT"
+def is_signal_halted(raw: Any) -> Tuple[bool, Optional[str]]:
+    """Validate signal and return `(halted, contract_error)`. Fail-closed on contract violation."""
+    sig, err = validate_runtime_signal(raw)
+    if err is not None or sig is None:
+        return True, err
+    return sig.halted, None
 
 
-def _incident_sort_key(idx: int, evt: Any) -> Tuple[int, Union[int, float], int]:
-    if isinstance(evt, dict):
-        seq = evt.get("seq")
-        if isinstance(seq, int) and not isinstance(seq, bool):
-            return (0, seq, idx)
-        if isinstance(seq, float) and math.isfinite(seq):
-            return (0, seq, idx)
-    return (1, idx, idx)
-
-
-def _collect_ordered_incidents(
-    new_incidents: Sequence[Tuple[str, Any]],
-) -> Tuple[List[Any], List[str]]:
-    ordered = sorted(
-        enumerate(new_incidents),
-        key=lambda pair: _incident_sort_key(pair[0], pair[1][1]),
-    )
-    reasons: List[str] = []
-    raw_evts: List[Any] = []
-    for _, (_, evt) in ordered:
-        raw_evts.append(evt)
-        r_txt = _format_incident_reason(evt)
-        if r_txt not in reasons:
-            reasons.append(r_txt)
-    return raw_evts, reasons
-
-
-def _canonical_event_key(evt: Any) -> str:
-    safe = _safe_jsonable(evt)
-    try:
-        return json.dumps(safe, ensure_ascii=False, sort_keys=True, default=str)
-    except RecursionError:
-        return _canonical_serialize_iterative(safe)
-    except Exception:
-        return str(safe)
-
-
-def _extract_incident_streams(
-    snap: Optional[Dict[str, Any]],
-    *,
-    incident_extractor: Optional[IncidentExtractorFn] = None,
-) -> Dict[str, List[Tuple[str, Any]]]:
+def _diff_incident_tokens(
+    before: Tuple[str, ...],
+    after: Tuple[str, ...],
+) -> List[str]:
     """
-    Extract named incident streams independently so rolling-window shifts in one stream
-    are NEVER masked or misattributed by unchanged events in another stream.
+    Detect newly added incident tokens between two snapshots while preserving exact
+    duplicate occurrence counts (multiset subtraction) and arrival order.
     """
-    streams: Dict[str, List[Tuple[str, Any]]] = {}
-    if incident_extractor is not None:
-        raw = incident_extractor(snap)
-        if isinstance(raw, dict):
-            for k, v in raw.items():
-                if isinstance(v, (list, tuple)):
-                    streams[str(k)] = [(_canonical_event_key(item), item) for item in v]
-            return streams
-        evts = list(raw or [])
-        streams["custom"] = [(_canonical_event_key(item), item) for item in evts]
-        return streams
-    if not isinstance(snap, dict):
-        return streams
-    for key in ("incidents", "fault_events"):
-        val = snap.get(key)
-        if isinstance(val, list):
-            streams[key] = [(_canonical_event_key(item), item) for item in val]
-    return streams
+    if not after:
+        return []
+    if not before:
+        return list(after)
+    # Exact suffix overlap for fixed-capacity rolling windows where oldest tokens drop off the front
+    if len(after) <= len(before):
+        for overlap in range(min(len(before), len(after)), 0, -1):
+            if before[-overlap:] == after[:overlap]:
+                return list(after[overlap:])
+    before_counts = collections.Counter(before)
+    after_counts = collections.Counter(after)
+    delta = after_counts - before_counts
+    if not delta:
+        return []
+    # Preserve order from `after`, emitting each newly added occurrence count accurately
+    emitted: collections.Counter = collections.Counter()
+    result: List[str] = []
+    # Walk `after` from the tail to pick the newest occurrences, then restore forward order
+    for tok in reversed(after):
+        if emitted[tok] < delta[tok]:
+            emitted[tok] += 1
+            result.append(tok)
+    result.reverse()
+    return result
 
 
-def _detect_new_incidents(
-    pre_streams: Dict[str, List[Tuple[str, Any]]],
-    post_streams: Dict[str, List[Tuple[str, Any]]],
-) -> List[Tuple[str, Any]]:
+def _merge_multiset_tokens(
+    first: Sequence[str],
+    second: Sequence[str],
+) -> List[str]:
     """
-    Detect newly appended events per stream via longest suffix-prefix overlap.
-    Catches both growing lists and fixed-capacity rolling buffers while accurately
-    identifying the exact newly-added incident(s).
+    Merge incident tokens observed across two stages by taking the per-token maximum
+    occurrence count (prevents losing duplicates within a stage while avoiding double-counting
+    the exact same persistent token seen in both stages).
     """
-    new_items: List[Tuple[str, Any]] = []
-    for stream_name, post_list in post_streams.items():
-        if not post_list:
-            continue
-        pre_list = pre_streams.get(stream_name, [])
-        pre_keys = [k for k, _ in pre_list]
-        post_keys = [k for k, _ in post_list]
-        if post_keys == pre_keys:
-            continue
-        # Ignore pure tail-truncation where no new items were added
-        if len(post_keys) < len(pre_keys) and pre_keys[: len(post_keys)] == post_keys:
-            continue
-        max_ov = min(len(pre_keys), len(post_keys))
-        overlap = 0
-        for k in range(max_ov, 0, -1):
-            if pre_keys[len(pre_keys) - k :] == post_keys[:k]:
-                overlap = k
-                break
-        if overlap < len(post_list):
-            for _, raw_item in post_list[overlap:]:
-                new_items.append((stream_name, raw_item))
-    return new_items
+    if not first:
+        return list(second)
+    if not second:
+        return list(first)
+    c1 = collections.Counter(first)
+    c2 = collections.Counter(second)
+    extra = c2 - c1
+    out = list(first)
+    if extra:
+        taken: collections.Counter = collections.Counter()
+        tail: List[str] = []
+        for tok in reversed(second):
+            if taken[tok] < extra[tok]:
+                taken[tok] += 1
+                tail.append(tok)
+        tail.reverse()
+        out.extend(tail)
+    return out
 
 
 class ExecutionCancelToken:
     """
-    Thread-safe preemptive cancellation & active subprocess termination primitive.
-    Allows an out-of-band E-stop / safety watchdog thread to abort in-flight Infal executions
-    immediately without waiting for coarse orchestrator locks.
+    Thread-safe monotonic cancellation token for preempting in-flight Infal executions.
+    Calling `cancel()` increments `generation` and immediately kills all registered subprocesses.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._event = threading.Event()
-        self._procs: List[subprocess.Popen] = []
         self._generation: int = 0
+        self._cancelled: bool = False
         self._reason: str = ""
+        self._active_procs: List[subprocess.Popen] = []
 
     def generation(self) -> int:
         with self._lock:
@@ -302,72 +227,76 @@ class ExecutionCancelToken:
         with self._lock:
             if expected_generation is not None and self._generation != expected_generation:
                 return True
-            return self._event.is_set()
+            return self._cancelled
 
     def reason(self) -> str:
         with self._lock:
             return self._reason
 
     def register_process(self, proc: subprocess.Popen, expected_generation: Optional[int] = None) -> bool:
-        """Register an active child process; returns False and terminates immediately if already cancelled."""
+        kill_now = False
         with self._lock:
-            cancelled = self._event.is_set() or (
+            if self._cancelled or (
                 expected_generation is not None and self._generation != expected_generation
-            )
-            if not cancelled:
-                self._procs.append(proc)
-                return True
-        self._terminate_proc(proc)
-        return False
+            ):
+                kill_now = True
+            else:
+                self._active_procs.append(proc)
+        if kill_now:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return False
+        return True
 
     def unregister_process(self, proc: subprocess.Popen) -> None:
         with self._lock:
-            self._procs = [p for p in self._procs if p is not proc]
+            try:
+                self._active_procs.remove(proc)
+            except ValueError:
+                pass
 
-    @staticmethod
-    def _terminate_proc(proc: subprocess.Popen) -> None:
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=0.4)
-                except Exception:
-                    proc.kill()
-        except Exception:
-            pass
-
-    def cancel(self, reason: str = "ESTOP_PREEMPTED") -> int:
-        """Latch cancellation, bump generation, and immediately terminate all active child processes."""
+    def cancel(self, reason: str = "ESTOP_PREEMPT") -> int:
+        procs: List[subprocess.Popen] = []
         with self._lock:
-            self._event.set()
             self._generation += 1
-            self._reason = reason
-            procs = list(self._procs)
-            self._procs.clear()
-        for proc in procs:
-            self._terminate_proc(proc)
-        return len(procs)
+            self._cancelled = True
+            self._reason = str(reason or "ESTOP_PREEMPT")
+            procs = list(self._active_procs)
+            self._active_procs.clear()
+        killed = 0
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.kill()
+                    killed += 1
+            except Exception:
+                pass
+        return killed
 
-    def reset(self) -> None:
+    def reset(self) -> int:
         with self._lock:
-            self._event.clear()
+            self._cancelled = False
             self._reason = ""
+            return self._generation
 
 
 @dataclass
 class InterlockResult:
-    ok: bool = True
+    """Outcome of a pre-execution interlock hook."""
+    ok: bool
     blocked: bool = False
     code: str = ""
     message: str = ""
     stage_name: str = ""
     elapsed_ms: float = 0.0
-    details: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class PostVerifyResult:
-    ok: bool = True
+    """Outcome of a closed-loop post-execution verification hook."""
+    ok: bool
     should_retry: bool = False
     code: str = ""
     message: str = ""
@@ -376,31 +305,32 @@ class PostVerifyResult:
 
 
 PreInterlockFn = Callable[[Dict[str, Any]], InterlockResult]
-PostVerifierFn = Callable[[Dict[str, Any], Dict[str, Any], Dict[str, Any]], PostVerifyResult]
+PostVerifierFn = Callable[[Dict[str, Any], RuntimeSignal, RuntimeSignal], PostVerifyResult]
 BeforeRetryFn = Callable[[Dict[str, Any], PostVerifyResult, int], None]
 
 
 class ExecutionGuardPipeline:
     """
-    Universal closed-loop execution guard:
-      pre_interlocks -> run verified Infal skill -> post_verifiers (+ bounded auto-retry recovery).
+    Domain-agnostic, strictly-typed execution guard pipeline for Infal agents:
+      Phase 0:   Preemptive CancelToken + Strict `RuntimeSignal` validation + Halt check
+      Phase 0.5: Optional structured `DecisionGate` contract validation
+      Phase 1:   Pluggable pre-execution interlocks (e.g. cargo stowage, quota lock)
+      Phase 2:   Pre-execution continuity check (baseline -> Phase 0 -> live_pre)
+      Phase 3:   Execute -> Post `RuntimeSignal` audit (halt / multiset incidents / epoch)
+                 -> Pluggable post-verifiers -> Governance-bounded auto-retry
     """
 
     def __init__(
         self,
         max_retries: int = 1,
-        governance: Optional[Any] = None,
-        intent_gate: Optional[IntentClarificationGate] = None,
+        governance: Any = None,
+        decision_gate: Optional[DecisionGate] = None,
         *,
-        state_inspector: Optional[StateInspectorFn] = None,
-        incident_extractor: Optional[IncidentExtractorFn] = None,
         incident_error_code: str = "CRITICAL_INCIDENT_DETECTED",
     ) -> None:
         self.max_retries = max(0, int(max_retries))
         self.governance = governance
-        self.intent_gate = intent_gate
-        self.state_inspector = state_inspector
-        self.incident_extractor = incident_extractor
+        self.decision_gate = decision_gate
         self.incident_error_code = str(incident_error_code or "CRITICAL_INCIDENT_DETECTED")
         self._pre_interlocks: List[Tuple[str, PreInterlockFn]] = []
         self._post_verifiers: List[Tuple[str, PostVerifierFn]] = []
@@ -412,30 +342,66 @@ class ExecutionGuardPipeline:
     def add_post_verifier(self, name: str, fn: PostVerifierFn) -> None:
         self._post_verifiers.append((name, fn))
 
-    def set_before_retry(self, fn: Optional[BeforeRetryFn]) -> None:
+    def set_before_retry(self, fn: BeforeRetryFn) -> None:
         self._before_retry = fn
+
+    def _read_signal(
+        self,
+        provider: Optional[SignalProviderFn],
+    ) -> Tuple[Optional[RuntimeSignal], Optional[str]]:
+        if provider is None:
+            return RuntimeSignal(), None
+        try:
+            raw = provider()
+        except Exception as exc:
+            return None, f"ADAPTER_CONTRACT_VIOLATION: signal_provider 抛出异常 ({type(exc).__name__})"
+        return validate_runtime_signal(raw)
+
+    @staticmethod
+    def _contract_violation_result(
+        err_msg: str,
+        stages: List[Dict[str, Any]],
+        retries: int = 0,
+        execution: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        stages.append({
+            "name": "🚨 适配器信号契约校验失败 (ADAPTER_CONTRACT_VIOLATION)",
+            "ok": False,
+            "ms": 0.0,
+            "code": "ADAPTER_CONTRACT_VIOLATION",
+            "detail": err_msg,
+        })
+        return {
+            "ok": False,
+            "blocked": True,
+            "runtime_estop_triggered": True,
+            "error_code": "ADAPTER_CONTRACT_VIOLATION",
+            "error": err_msg,
+            "stages": stages,
+            "retries": retries,
+            "execution": execution,
+        }
 
     def execute_guarded(
         self,
         context: Dict[str, Any],
         runner_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
+        signal_provider: Optional[SignalProviderFn] = None,
         *,
-        world_snapshot_fn: Optional[Callable[[], Dict[str, Any]]] = None,
         cancel_token: Optional[ExecutionCancelToken] = None,
         expected_generation: Optional[int] = None,
-        intent_verdict: Optional[ClarificationVerdict] = None,
-        utterance: Optional[str] = None,
-        resolved_intent: Optional[Dict[str, Any]] = None,
-        known_entities: Optional[Sequence[Dict[str, Any]]] = None,
-        baseline_snapshot: Optional[Dict[str, Any]] = None,
+        decision_payload: Optional[Dict[str, Any]] = None,
+        valid_entity_ids: Optional[Sequence[Any]] = None,
+        decision_verdict: Optional[DecisionVerdict] = None,
+        baseline_signal: Optional[SignalInput] = None,
     ) -> Dict[str, Any]:
         stages: List[Dict[str, Any]] = []
 
-        # Phase 0: Built-in Latched E-Stop & Preemptive Cancellation Gate (Fail-Closed)
+        # Phase 0: Preemptive Cancellation + Strict Baseline & Phase-0 Signal Validation
         if cancel_token is not None and cancel_token.is_cancelled(expected_generation):
-            msg = f"ABORT_ESTOP_ACTIVE: 执行已被紧急抢占取消 ({cancel_token.reason() or 'ESTOP'})"
+            msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到抢占取消 ({cancel_token.reason() or 'ESTOP'})，已零执行中止！"
             stages.append({
-                "name": "🛑 急停抢占门禁 (ABORT_ESTOP_ACTIVE)",
+                "name": "🛑 急停锁存硬门禁 (ABORT_ESTOP_ACTIVE)",
                 "ok": False,
                 "ms": 0.0,
                 "code": "ABORT_ESTOP_ACTIVE",
@@ -452,29 +418,26 @@ class ExecutionGuardPipeline:
                 "execution": None,
             }
 
-        pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else {}
-        p0_epoch = _extract_snapshot_epoch(pre_snap)
-        p0_incidents = _extract_incident_streams(pre_snap, incident_extractor=self.incident_extractor)
-        p0_base_epoch = _extract_snapshot_epoch(baseline_snapshot) if isinstance(baseline_snapshot, dict) else None
-        p0_base_incidents = (
-            _extract_incident_streams(baseline_snapshot, incident_extractor=self.incident_extractor)
-            if isinstance(baseline_snapshot, dict)
-            else None
-        )
-        p0_ep_changed = (
-            p0_base_epoch is not None and p0_epoch is not None and p0_epoch != p0_base_epoch
-        )
-        p0_new_inc: List[Tuple[str, Any]] = []
-        if p0_base_incidents is not None:
-            p0_new_inc = (
-                [(sn, ri) for sn, items in p0_incidents.items() for _, ri in items]
+        base_sig: Optional[RuntimeSignal] = None
+        if baseline_signal is not None:
+            base_sig, b_err = validate_runtime_signal(baseline_signal)
+            if b_err is not None or base_sig is None:
+                return self._contract_violation_result(b_err or "ADAPTER_CONTRACT_VIOLATION", stages)
+
+        p0_sig, p0_err = self._read_signal(signal_provider)
+        if p0_err is not None or p0_sig is None:
+            return self._contract_violation_result(p0_err or "ADAPTER_CONTRACT_VIOLATION", stages)
+
+        p0_ep_changed = base_sig is not None and p0_sig.epoch != base_sig.epoch
+        p0_new_tokens: List[str] = []
+        if base_sig is not None:
+            p0_new_tokens = (
+                list(p0_sig.incident_tokens)
                 if p0_ep_changed
-                else _detect_new_incidents(p0_base_incidents, p0_incidents)
+                else _diff_incident_tokens(base_sig.incident_tokens, p0_sig.incident_tokens)
             )
-        if is_world_estopped(pre_snap, state_inspector=self.state_inspector) or (
-            isinstance(baseline_snapshot, dict)
-            and is_world_estopped(baseline_snapshot, state_inspector=self.state_inspector)
-        ):
+
+        if p0_sig.halted or (base_sig is not None and base_sig.halted):
             gov_verdict = None
             if self.governance is not None:
                 gov_verdict = self.governance.decide_retry(
@@ -483,17 +446,13 @@ class ExecutionGuardPipeline:
                     recoverable=False,
                     estop_active=True,
                 )
-            p0_raw_evts: List[Any] = []
             p0_extra: List[str] = []
-            if isinstance(baseline_snapshot, dict):
-                if p0_new_inc:
-                    p0_raw_evts, p0_reasons = _collect_ordered_incidents(p0_new_inc)
-                    if p0_reasons:
-                        p0_extra.append(f"并发异常事件 ({' | '.join(p0_reasons)})")
-                if p0_ep_changed:
-                    p0_extra.append(f"系统重置 epoch {_fmt_epoch(p0_base_epoch)}→{_fmt_epoch(p0_epoch)}")
+            if p0_new_tokens:
+                p0_extra.append(f"并发异常事件 ({' | '.join(dict.fromkeys(p0_new_tokens))})")
+            if p0_ep_changed and base_sig is not None:
+                p0_extra.append(f"系统重置 epoch {base_sig.epoch}→{p0_sig.epoch}")
             p0_suf = f"（{'；'.join(p0_extra)}）" if p0_extra else ""
-            msg = f"ESTOP_LATCHED: 目标系统当前处于急停/安全锁存态{p0_suf}，未经显式复位禁止执行任何操作！"
+            msg = f"ESTOP_LATCHED: 目标系统处于停机/急停锁存态{p0_suf}，未经显式复位禁止执行！"
             stages.append({
                 "name": "🛑 急停锁存硬门禁 (ABORT_ESTOP_ACTIVE)",
                 "ok": False,
@@ -512,35 +471,22 @@ class ExecutionGuardPipeline:
                 "governance_verdict": gov_verdict,
                 "execution": None,
             }
-            if p0_raw_evts:
-                res_p0["new_incidents"] = p0_raw_evts
+            if p0_new_tokens:
+                res_p0["new_incidents"] = p0_new_tokens
             if p0_ep_changed:
                 res_p0["epoch_changed"] = True
             return res_p0
 
-        # Phase 0.5: Mandatory Runtime Intent Clarification & Fail-Closed Disambiguation Gate
-        active_gate = self.intent_gate
-        eff_verdict = intent_verdict
-        if eff_verdict is None and active_gate is not None:
-            raw_utt = utterance if utterance is not None else context.get("utterance")
-            ents = known_entities if known_entities is not None else (
-                pre_snap.get("objects") if isinstance(pre_snap, dict) else None
-            )
-            if isinstance(raw_utt, str) and raw_utt.strip():
-                v_utt = active_gate.evaluate_utterance(raw_utt, ents)
-                if (not v_utt.allowed) or v_utt.action == IntentAction.HOLD_NO_OP.value:
-                    eff_verdict = v_utt
-            if eff_verdict is None:
-                res_int = resolved_intent if resolved_intent is not None else context.get("resolved_intent")
-                if res_int is not None:
-                    v_int = active_gate.validate_resolved_intent(res_int, ents)
-                    if not v_int.allowed:
-                        eff_verdict = v_int
+        # Phase 0.5: Optional Structured Decision Contract Gate
+        eff_verdict: Optional[DecisionVerdict] = decision_verdict
+        if eff_verdict is None and decision_payload is not None:
+            gate = self.decision_gate if self.decision_gate is not None else DecisionGate()
+            eff_verdict = gate.validate_decision(decision_payload, valid_entity_ids)
 
         if eff_verdict is not None:
             if eff_verdict.action == IntentAction.HOLD_NO_OP.value:
                 stages.append({
-                    "name": f"🛡️ 意图保静门禁 ({eff_verdict.code})",
+                    "name": "🛡️ 决策门禁：显式保持不动 (HOLD_NO_OP)",
                     "ok": True,
                     "ms": 0.0,
                     "code": eff_verdict.code,
@@ -549,16 +495,19 @@ class ExecutionGuardPipeline:
                 return {
                     "ok": True,
                     "blocked": False,
+                    "runtime_estop_triggered": False,
                     "action": IntentAction.HOLD_NO_OP.value,
-                    "clarification": eff_verdict.to_dict(),
+                    "error_code": "",
+                    "error": "",
+                    "decision": eff_verdict.to_dict(),
                     "stages": stages,
                     "retries": 0,
-                    "execution": None,
+                    "execution": {"ok": True, "action": IntentAction.HOLD_NO_OP.value},
                 }
             if not eff_verdict.allowed:
                 is_estop = eff_verdict.action == IntentAction.ESTOP.value
                 stages.append({
-                    "name": f"💬 意图消歧/澄清门禁 ({eff_verdict.code})",
+                    "name": f"🛑 决策契约门禁拦截 ({eff_verdict.code})",
                     "ok": False,
                     "ms": 0.0,
                     "code": eff_verdict.code,
@@ -567,16 +516,17 @@ class ExecutionGuardPipeline:
                 return {
                     "ok": False,
                     "blocked": True,
-                    "runtime_estop_triggered": is_estop,
+                    "runtime_estop_triggered": is_estop or (eff_verdict.code == "ADAPTER_CONTRACT_VIOLATION"),
+                    "action": eff_verdict.action,
                     "error_code": eff_verdict.code,
                     "error": eff_verdict.reason,
-                    "clarification": eff_verdict.to_dict(),
+                    "decision": eff_verdict.to_dict(),
                     "stages": stages,
                     "retries": 0,
                     "execution": None,
                 }
 
-        # Phase 1: Deterministic Pre-Execution Interlocks
+        # Phase 1: Pluggable Pre-Execution Interlocks
         for name, fn in self._pre_interlocks:
             t0 = time.monotonic()
             res = fn(context)
@@ -600,62 +550,34 @@ class ExecutionGuardPipeline:
                     "execution": None,
                 }
 
-        # Phase 2 & 3: Execute + Built-in E-Stop/Incident Audit + Closed-Loop Post-Verification + Bounded Auto-Retry
-        live_pre_snap = world_snapshot_fn() if world_snapshot_fn is not None else pre_snap
-        live_epoch = _extract_snapshot_epoch(live_pre_snap)
-        live_incidents = _extract_incident_streams(live_pre_snap, incident_extractor=self.incident_extractor)
-        if isinstance(baseline_snapshot, dict):
-            base_epoch = p0_base_epoch
-            base_incidents = p0_base_incidents if p0_base_incidents is not None else {}
-            live_ep_changed_base = (
-                base_epoch is not None
-                and live_epoch is not None
-                and live_epoch != base_epoch
-            )
-            live_ep_changed_p0 = (
-                p0_epoch is not None
-                and live_epoch is not None
-                and live_epoch != p0_epoch
-            )
-            pre_epoch_changed = p0_ep_changed or live_ep_changed_base or live_ep_changed_p0
-            pre_from_ep = base_epoch if (p0_ep_changed or live_ep_changed_base) else p0_epoch
-            pre_to_ep = live_epoch if (live_ep_changed_base or live_ep_changed_p0) else p0_epoch
-            # Retain transient incidents already observed at Phase 0 `pre_snap` even if cleared by `live_pre_snap`!
-            pre_new_inc: List[Tuple[str, Any]] = list(p0_new_inc)
-            if live_ep_changed_base or live_ep_changed_p0:
-                live_new_inc = [
-                    (stream_name, raw_item)
-                    for stream_name, items in live_incidents.items()
-                    for _, raw_item in items
-                ]
+        # Phase 2: Pre-Execution Signal Continuity Check (baseline -> Phase 0 -> live_pre)
+        live_sig, live_err = self._read_signal(signal_provider)
+        if live_err is not None or live_sig is None:
+            return self._contract_violation_result(live_err or "ADAPTER_CONTRACT_VIOLATION", stages)
+
+        if base_sig is not None:
+            live_ep_vs_base = live_sig.epoch != base_sig.epoch
+            live_ep_vs_p0 = live_sig.epoch != p0_sig.epoch
+            pre_ep_changed = p0_ep_changed or live_ep_vs_base or live_ep_vs_p0
+            pre_from_ep = base_sig.epoch if (p0_ep_changed or live_ep_vs_base) else p0_sig.epoch
+            pre_to_ep = live_sig.epoch if (live_ep_vs_base or live_ep_vs_p0) else p0_sig.epoch
+
+            if live_ep_vs_base or live_ep_vs_p0:
+                live_new = list(live_sig.incident_tokens)
             else:
-                live_new_inc = _detect_new_incidents(base_incidents, live_incidents)
-                p0_to_live_inc = _detect_new_incidents(p0_incidents, live_incidents)
-                if p0_to_live_inc:
-                    seen_l = {(sn, _canonical_event_key(ev)) for sn, ev in live_new_inc}
-                    for sn, ev in p0_to_live_inc:
-                        ck = (sn, _canonical_event_key(ev))
-                        if ck not in seen_l:
-                            seen_l.add(ck)
-                            live_new_inc.append((sn, ev))
-            if live_new_inc:
-                seen_p = {(sn, _canonical_event_key(ev)) for sn, ev in pre_new_inc}
-                for sn, ev in live_new_inc:
-                    ck = (sn, _canonical_event_key(ev))
-                    if ck not in seen_p:
-                        seen_p.add(ck)
-                        pre_new_inc.append((sn, ev))
-            pre_raw_evts, pre_inc_reasons = _collect_ordered_incidents(pre_new_inc) if pre_new_inc else ([], [])
-            if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or is_world_estopped(
-                live_pre_snap, state_inspector=self.state_inspector
-            ):
+                from_base = _diff_incident_tokens(base_sig.incident_tokens, live_sig.incident_tokens)
+                from_p0 = _diff_incident_tokens(p0_sig.incident_tokens, live_sig.incident_tokens)
+                live_new = _merge_multiset_tokens(from_base, from_p0)
+            pre_new_tokens = _merge_multiset_tokens(p0_new_tokens, live_new)
+
+            if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or live_sig.halted:
                 extra_p: List[str] = []
-                if pre_inc_reasons:
-                    extra_p.append(f"并发异常事件 ({' | '.join(pre_inc_reasons)})")
-                if pre_epoch_changed:
-                    extra_p.append(f"系统重置 epoch {_fmt_epoch(pre_from_ep)}→{_fmt_epoch(pre_to_ep)}")
+                if pre_new_tokens:
+                    extra_p.append(f"并发异常事件 ({' | '.join(dict.fromkeys(pre_new_tokens))})")
+                if pre_ep_changed:
+                    extra_p.append(f"系统重置 epoch {pre_from_ep}→{pre_to_ep}")
                 suf_p = f"（{'；'.join(extra_p)}）" if extra_p else ""
-                msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到急停锁存或抢占取消{suf_p}，已零执行中止！"
+                msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到停机锁存或抢占取消{suf_p}，已零执行中止！"
                 stages.append({
                     "name": "🛑 运行前急停锁存门禁 (ABORT_ESTOP_ACTIVE)",
                     "ok": False,
@@ -673,20 +595,17 @@ class ExecutionGuardPipeline:
                     "retries": 0,
                     "execution": None,
                 }
-                if pre_raw_evts:
-                    res_p["new_incidents"] = pre_raw_evts
-                if pre_epoch_changed:
+                if pre_new_tokens:
+                    res_p["new_incidents"] = pre_new_tokens
+                if pre_ep_changed:
                     res_p["epoch_changed"] = True
                 return res_p
-            if pre_new_inc:
-                joined_pre = " | ".join(pre_inc_reasons) if pre_inc_reasons else "UNEXPECTED_CRITICAL_INCIDENT"
-                ep_note_pre = (
-                    f"；且预检期间系统发生重置 epoch {_fmt_epoch(pre_from_ep)}→{_fmt_epoch(pre_to_ep)}"
-                    if pre_epoch_changed
-                    else ""
-                )
+
+            if pre_new_tokens:
+                joined_pre = " | ".join(dict.fromkeys(pre_new_tokens))
+                ep_note = f"；且系统重置 epoch {pre_from_ep}→{pre_to_ep}" if pre_ep_changed else ""
                 inc_code = self.incident_error_code
-                msg = f"{inc_code}: 执行前连续基线核验检测到决策后新增严重异常事件 ({joined_pre}{ep_note_pre})，已零执行中止！"
+                msg = f"{inc_code}: 执行前基线连续性核验检测到新增异常事件 ({joined_pre}{ep_note})，已零执行中止！"
                 stages.append({
                     "name": f"🚨 执行前基线连续性核验失败 ({inc_code})",
                     "ok": False,
@@ -694,25 +613,23 @@ class ExecutionGuardPipeline:
                     "code": inc_code,
                     "detail": msg,
                 })
-                res_pre_inc: Dict[str, Any] = {
+                res_pi: Dict[str, Any] = {
                     "ok": False,
                     "blocked": True,
                     "runtime_estop_triggered": True,
                     "error_code": inc_code,
                     "error": msg,
-                    "new_incidents": pre_raw_evts,
+                    "new_incidents": pre_new_tokens,
                     "stages": stages,
                     "retries": 0,
                     "execution": None,
                 }
-                if pre_epoch_changed:
-                    res_pre_inc["epoch_changed"] = True
-                return res_pre_inc
-            if pre_epoch_changed:
-                msg = (
-                    f"STATE_EPOCH_RESET: 执行前连续基线核验检测到目标系统状态在决策后被重置 "
-                    f"(epoch {_fmt_epoch(pre_from_ep)} → {_fmt_epoch(pre_to_ep)})，已零执行中止！"
-                )
+                if pre_ep_changed:
+                    res_pi["epoch_changed"] = True
+                return res_pi
+
+            if pre_ep_changed:
+                msg = f"STATE_EPOCH_RESET: 执行前检测到目标系统状态重置 (epoch {pre_from_ep} → {pre_to_ep})，已零执行中止！"
                 stages.append({
                     "name": "🚨 执行前状态代次重置中止 (STATE_EPOCH_RESET)",
                     "ok": False,
@@ -731,59 +648,45 @@ class ExecutionGuardPipeline:
                     "retries": 0,
                     "execution": None,
                 }
-            # Preserve BOTH live_pre_snap AND baseline_snapshot independently so an incomplete
-            # snapshot (e.g. missing `epoch`) NEVER erases a known epoch or masks reappeared events!
-            pre_snap = baseline_snapshot
-            live_pre_epoch = live_epoch if live_epoch is not None else (p0_epoch if p0_epoch is not None else base_epoch)
-            live_pre_incidents = live_incidents
-            extra_base_epoch = base_epoch
-            extra_base_incidents: Optional[Dict[str, List[Tuple[str, Any]]]] = base_incidents
-        else:
-            pre_snap = live_pre_snap
-            live_pre_epoch = live_epoch if live_epoch is not None else p0_epoch
-            live_pre_incidents = live_incidents
-            extra_base_epoch = None
-            extra_base_incidents = None
+
+        # Phase 3: Execute + Post-Signal Audit + Post-Verifiers + Governance-Bounded Auto-Retry
+        pre_sig = live_sig
+        extra_base_sig = base_sig
         retries_done = 0
         last_exec: Dict[str, Any] = {}
 
         while True:
-            iter_snap = live_pre_snap if retries_done == 0 else (
-                world_snapshot_fn() if world_snapshot_fn is not None else {}
-            )
-            retry_ep_changed = False
-            retry_iter_ep = None
-            retry_raw_evts: List[Any] = []
-            retry_reasons: List[str] = []
-            if retries_done > 0:
-                retry_iter_ep = _extract_snapshot_epoch(iter_snap)
-                retry_ep_changed = (
-                    live_pre_epoch is not None and retry_iter_ep is not None and retry_iter_ep != live_pre_epoch
-                )
-                iter_inc = _extract_incident_streams(iter_snap, incident_extractor=self.incident_extractor)
-                r_new = (
-                    [(sn, ri) for sn, items in iter_inc.items() for _, ri in items]
-                    if retry_ep_changed
-                    else _detect_new_incidents(live_pre_incidents, iter_inc)
-                )
-                if r_new:
-                    retry_raw_evts, retry_reasons = _collect_ordered_incidents(r_new)
+            if retries_done == 0:
+                iter_sig = pre_sig
+            else:
+                iter_sig, iter_err = self._read_signal(signal_provider)
+                if iter_err is not None or iter_sig is None:
+                    return self._contract_violation_result(
+                        iter_err or "ADAPTER_CONTRACT_VIOLATION", stages, retries=retries_done, execution=last_exec or None
+                    )
 
-            if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or is_world_estopped(
-                iter_snap, state_inspector=self.state_inspector
-            ):
+            retry_ep_changed = retries_done > 0 and (iter_sig.epoch != pre_sig.epoch)
+            retry_new_tokens: List[str] = []
+            if retries_done > 0:
+                retry_new_tokens = (
+                    list(iter_sig.incident_tokens)
+                    if retry_ep_changed
+                    else _diff_incident_tokens(pre_sig.incident_tokens, iter_sig.incident_tokens)
+                )
+
+            if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or iter_sig.halted:
                 reason_txt = (
                     cancel_token.reason() or "ESTOP"
                     if (cancel_token is not None and cancel_token.is_cancelled(expected_generation))
                     else "ESTOP_LATCHED"
                 )
-                retry_extra: List[str] = []
-                if retry_reasons:
-                    retry_extra.append(f"并发异常事件 ({' | '.join(retry_reasons)})")
+                extra_r: List[str] = []
+                if retry_new_tokens:
+                    extra_r.append(f"并发异常事件 ({' | '.join(dict.fromkeys(retry_new_tokens))})")
                 if retry_ep_changed:
-                    retry_extra.append(f"系统重置 epoch {_fmt_epoch(live_pre_epoch)}→{_fmt_epoch(retry_iter_ep)}")
-                extra_s = f"；{'；'.join(retry_extra)}" if retry_extra else ""
-                msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到急停锁存或抢占取消 ({reason_txt}{extra_s})，已零执行中止！"
+                    extra_r.append(f"系统重置 epoch {pre_sig.epoch}→{iter_sig.epoch}")
+                suf_r = f"；{'；'.join(extra_r)}" if extra_r else ""
+                msg = f"ABORT_ESTOP_ACTIVE: 运行前检测到停机锁存或抢占取消 ({reason_txt}{suf_r})，已中止执行！"
                 stages.append({
                     "name": "🛑 运行前急停锁存门禁 (ABORT_ESTOP_ACTIVE)",
                     "ok": False,
@@ -791,7 +694,7 @@ class ExecutionGuardPipeline:
                     "code": "ABORT_ESTOP_ACTIVE",
                     "detail": msg,
                 })
-                res_pre_e: Dict[str, Any] = {
+                res_re: Dict[str, Any] = {
                     "ok": False,
                     "blocked": True,
                     "runtime_estop_triggered": True,
@@ -801,16 +704,17 @@ class ExecutionGuardPipeline:
                     "retries": retries_done,
                     "execution": last_exec or None,
                 }
-                if retry_raw_evts:
-                    res_pre_e["new_incidents"] = retry_raw_evts
+                if retry_new_tokens:
+                    res_re["new_incidents"] = retry_new_tokens
                 if retry_ep_changed:
-                    res_pre_e["epoch_changed"] = True
-                return res_pre_e
-            if retries_done > 0 and retry_raw_evts:
-                joined_rr = " | ".join(retry_reasons) if retry_reasons else "UNEXPECTED_CRITICAL_INCIDENT"
-                ep_rr = f"；且重试前系统发生重置 epoch {_fmt_epoch(live_pre_epoch)}→{_fmt_epoch(retry_iter_ep)}" if retry_ep_changed else ""
+                    res_re["epoch_changed"] = True
+                return res_re
+
+            if retries_done > 0 and retry_new_tokens:
+                joined_rr = " | ".join(dict.fromkeys(retry_new_tokens))
+                ep_rr = f"；且系统重置 epoch {pre_sig.epoch}→{iter_sig.epoch}" if retry_ep_changed else ""
                 inc_code = self.incident_error_code
-                msg = f"{inc_code}: 重试前状态核验检测到新增严重异常事件 ({joined_rr}{ep_rr})，已中止重试！"
+                msg = f"{inc_code}: 重试前状态核验检测到新增异常事件 ({joined_rr}{ep_rr})，已中止重试！"
                 stages.append({
                     "name": f"🚨 重试前状态核验失败 ({inc_code})",
                     "ok": False,
@@ -824,7 +728,7 @@ class ExecutionGuardPipeline:
                     "runtime_estop_triggered": True,
                     "error_code": inc_code,
                     "error": msg,
-                    "new_incidents": retry_raw_evts,
+                    "new_incidents": retry_new_tokens,
                     "stages": stages,
                     "retries": retries_done,
                     "execution": last_exec or None,
@@ -832,11 +736,9 @@ class ExecutionGuardPipeline:
                 if retry_ep_changed:
                     res_ri["epoch_changed"] = True
                 return res_ri
+
             if retries_done > 0 and retry_ep_changed:
-                msg = (
-                    f"STATE_EPOCH_RESET: 重试前检测到目标系统状态发生重置 "
-                    f"(epoch {_fmt_epoch(live_pre_epoch)} → {_fmt_epoch(retry_iter_ep)})，已中止重试！"
-                )
+                msg = f"STATE_EPOCH_RESET: 重试前检测到目标系统状态重置 (epoch {pre_sig.epoch} → {iter_sig.epoch})，已中止重试！"
                 stages.append({
                     "name": "🚨 重试前状态代次重置中止 (STATE_EPOCH_RESET)",
                     "ok": False,
@@ -855,62 +757,43 @@ class ExecutionGuardPipeline:
                     "retries": retries_done,
                     "execution": last_exec or None,
                 }
+
             if retries_done > 0:
-                pre_snap = iter_snap
-                if retry_iter_ep is not None:
-                    live_pre_epoch = retry_iter_ep
-                live_pre_incidents = _extract_incident_streams(iter_snap, incident_extractor=self.incident_extractor)
-                extra_base_epoch = None
-                extra_base_incidents = None
+                pre_sig = iter_sig
+                extra_base_sig = None
 
             last_exec = runner_fn(context)
-            post_snap = world_snapshot_fn() if world_snapshot_fn is not None else {}
-            post_epoch = _extract_snapshot_epoch(post_snap)
-            ep_changed_live = (
-                live_pre_epoch is not None
-                and post_epoch is not None
-                and post_epoch != live_pre_epoch
-            )
-            ep_changed_base = (
-                extra_base_epoch is not None
-                and post_epoch is not None
-                and post_epoch != extra_base_epoch
-            )
+            post_sig, post_err = self._read_signal(signal_provider)
+            if post_err is not None or post_sig is None:
+                return self._contract_violation_result(
+                    post_err or "ADAPTER_CONTRACT_VIOLATION", stages, retries=retries_done, execution=last_exec
+                )
+
+            ep_changed_live = post_sig.epoch != pre_sig.epoch
+            ep_changed_base = extra_base_sig is not None and post_sig.epoch != extra_base_sig.epoch
             epoch_changed = ep_changed_live or ep_changed_base
-            from_epoch = live_pre_epoch if ep_changed_live else extra_base_epoch
-            post_estop = is_world_estopped(post_snap, state_inspector=self.state_inspector)
+            from_ep = pre_sig.epoch if ep_changed_live else (extra_base_sig.epoch if extra_base_sig is not None else pre_sig.epoch)
+
             post_cancelled = bool(cancel_token is not None and cancel_token.is_cancelled(expected_generation))
-            post_incidents = _extract_incident_streams(post_snap, incident_extractor=self.incident_extractor)
             if epoch_changed:
-                # Target system reset mid-flight: every event present in the new epoch occurred
-                # AFTER the reset and MUST be reported (never hidden by sequence reset!).
-                new_incidents = [
-                    (stream_name, raw_item)
-                    for stream_name, items in post_incidents.items()
-                    for _, raw_item in items
-                ]
+                new_tokens = list(post_sig.incident_tokens)
             else:
-                new_incidents = _detect_new_incidents(live_pre_incidents, post_incidents)
-                if extra_base_incidents is not None:
-                    base_diff = _detect_new_incidents(extra_base_incidents, post_incidents)
-                    seen_keys = {(sn, _canonical_event_key(ev)) for sn, ev in new_incidents}
-                    for sn, ev in base_diff:
-                        ck = (sn, _canonical_event_key(ev))
-                        if ck not in seen_keys:
-                            seen_keys.add(ck)
-                            new_incidents.append((sn, ev))
+                from_live = _diff_incident_tokens(pre_sig.incident_tokens, post_sig.incident_tokens)
+                if extra_base_sig is not None:
+                    from_base_post = _diff_incident_tokens(extra_base_sig.incident_tokens, post_sig.incident_tokens)
+                    new_tokens = _merge_multiset_tokens(from_live, from_base_post)
+                else:
+                    new_tokens = from_live
 
-            raw_evts, incident_reasons = _collect_ordered_incidents(new_incidents) if new_incidents else ([], [])
-
-            if post_cancelled or post_estop:
+            if post_cancelled or post_sig.halted:
                 orig_err = str(last_exec.get("error") or last_exec.get("stdout") or "").strip()
                 extra_parts: List[str] = []
-                if incident_reasons:
-                    extra_parts.append(f"并发异常事件 ({' | '.join(incident_reasons)})")
+                if new_tokens:
+                    extra_parts.append(f"并发异常事件 ({' | '.join(dict.fromkeys(new_tokens))})")
                 if epoch_changed:
-                    extra_parts.append(f"系统重置 epoch {_fmt_epoch(from_epoch)}→{_fmt_epoch(post_epoch)}")
+                    extra_parts.append(f"系统重置 epoch {from_ep}→{post_sig.epoch}")
                 suffix = f"（{'；'.join(extra_parts)}）" if extra_parts else ""
-                msg = f"ABORT_ESTOP_ACTIVE: 执行期间触发急停锁存或强制抢占取消{suffix}，已中止后续动作并拒绝上报成功！"
+                msg = f"ABORT_ESTOP_ACTIVE: 执行期间触发急停锁存或抢占取消{suffix}，拒绝上报成功！"
                 if orig_err:
                     msg = f"{msg}\n{orig_err}"
                 stages.append({
@@ -920,7 +803,7 @@ class ExecutionGuardPipeline:
                     "code": "ABORT_ESTOP_ACTIVE",
                     "detail": msg,
                 })
-                res_estop: Dict[str, Any] = {
+                res_e: Dict[str, Any] = {
                     "ok": False,
                     "blocked": True,
                     "runtime_estop_triggered": True,
@@ -930,21 +813,17 @@ class ExecutionGuardPipeline:
                     "retries": retries_done,
                     "execution": last_exec,
                 }
-                if raw_evts:
-                    res_estop["new_incidents"] = raw_evts
+                if new_tokens:
+                    res_e["new_incidents"] = new_tokens
                 if epoch_changed:
-                    res_estop["epoch_changed"] = True
-                return res_estop
+                    res_e["epoch_changed"] = True
+                return res_e
 
-            if new_incidents:
-                joined_reasons = " | ".join(incident_reasons) if incident_reasons else "UNEXPECTED_CRITICAL_INCIDENT"
-                epoch_note = (
-                    f"；且执行期间系统发生重置 epoch {_fmt_epoch(from_epoch)}→{_fmt_epoch(post_epoch)}"
-                    if epoch_changed
-                    else ""
-                )
+            if new_tokens:
+                joined_reasons = " | ".join(dict.fromkeys(new_tokens))
+                ep_note = f"；且系统重置 epoch {from_ep}→{post_sig.epoch}" if epoch_changed else ""
                 inc_code = self.incident_error_code
-                msg = f"{inc_code}: 闭环状态核验检测到新增严重异常事件 ({joined_reasons}{epoch_note})，严禁虚假上报成功！"
+                msg = f"{inc_code}: 闭环状态核验检测到新增严重异常事件 ({joined_reasons}{ep_note})，严禁虚假上报成功！"
                 stages.append({
                     "name": f"🚨 闭环状态核验失败 ({inc_code})",
                     "ok": False,
@@ -958,7 +837,7 @@ class ExecutionGuardPipeline:
                     "runtime_estop_triggered": True,
                     "error_code": inc_code,
                     "error": msg,
-                    "new_incidents": raw_evts,
+                    "new_incidents": new_tokens,
                     "stages": stages,
                     "retries": retries_done,
                     "execution": last_exec,
@@ -968,10 +847,7 @@ class ExecutionGuardPipeline:
                 return res_inc
 
             if epoch_changed:
-                msg = (
-                    f"STATE_EPOCH_RESET: 执行期间检测到目标系统状态发生重置 "
-                    f"(epoch {_fmt_epoch(from_epoch)} → {_fmt_epoch(post_epoch)})，已中止在途任务并拒绝虚假上报成功！"
-                )
+                msg = f"STATE_EPOCH_RESET: 执行期间检测到目标系统状态重置 (epoch {from_ep} → {post_sig.epoch})，拒绝虚假上报成功！"
                 stages.append({
                     "name": "🚨 运行中状态代次重置中止 (STATE_EPOCH_RESET)",
                     "ok": False,
@@ -1005,7 +881,7 @@ class ExecutionGuardPipeline:
             failed_v: Optional[PostVerifyResult] = None
             failed_name = ""
             for vname, vfn in self._post_verifiers:
-                vres = vfn(context, pre_snap, post_snap)
+                vres = vfn(context, pre_sig, post_sig)
                 if not vres.ok:
                     failed_v = vres
                     failed_name = vname
@@ -1030,7 +906,6 @@ class ExecutionGuardPipeline:
                     "execution": last_exec,
                 }
 
-            estop_active = is_world_estopped(post_snap, state_inspector=self.state_inspector)
             allow_retry = False
             retry_verdict: Optional[Dict[str, Any]] = None
             if self.governance is not None:
@@ -1038,17 +913,16 @@ class ExecutionGuardPipeline:
                     retries_done=retries_done,
                     declared_max_retries=self.max_retries,
                     recoverable=bool(failed_v.should_retry),
-                    estop_active=estop_active,
+                    estop_active=post_sig.halted,
                 )
                 allow_retry = bool(retry_verdict.get("retry"))
             else:
-                allow_retry = (not estop_active) and bool(failed_v.should_retry) and (retries_done < self.max_retries)
+                allow_retry = (not post_sig.halted) and bool(failed_v.should_retry) and (retries_done < self.max_retries)
 
             if allow_retry:
                 retries_done += 1
-                if post_epoch is not None:
-                    live_pre_epoch = post_epoch
-                live_pre_incidents = post_incidents
+                pre_sig = post_sig
+                extra_base_sig = None
                 if self._before_retry is not None:
                     self._before_retry(context, failed_v, retries_done)
                 continue

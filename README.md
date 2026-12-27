@@ -5,9 +5,9 @@
 [![Dependencies: Zero](https://img.shields.io/badge/dependencies-zero%20(stdlib%20%2B%20SQLite)-brightgreen.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**Zero-dependency upper-layer cognitive, memory, skill distillation, multi-step atomic composition, closed-loop guard, and constitutional governance SDK** for long-running [Infal](https://github.com/unfalltable/infal) agents and robots.
+**Zero-dependency verifiable runtime, bounded agent memory, skill distillation, multi-step atomic composition, strict `RuntimeSignal` guard, and constitutional governance harness** (`v0.2.0`) for Cloud/Local LLM [Infal](https://github.com/unfalltable/infal) agents and robots.
 
-> **中文定位**：面向长期运行 AI 智能体与机器人的**零第三方依赖上层治理底座**（纯 Python 3 标准库 + SQLite WAL），解决系统跑满 60 天后必然爆发的四大真实工程难题：**记忆膨胀、任务乱建硬编码技能、复用漂移篡改、安全护栏失守**。
+> **中文定位**：面向云端/本地大模型智能体与机器人的**零第三方依赖 Infal 运行时与 Agent 治理底座**（纯 Python 3 标准库 + SQLite WAL）。严格遵循**契约优先、边界拒收（Fail-Closed）**原则——详见 [CONTRACT.md](CONTRACT.md)（明确声明本层保证什么、违约如何拒收，以及离线 NLP 正则/原始硬件遥测解析归上层应用与适配器负责）。
 
 ---
 

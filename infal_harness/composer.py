@@ -3,15 +3,12 @@
 Multi-Step Atomic Plan Composer (`infal_harness.composer`)
 ==========================================================
 
-Implements Task != Skill orchestration:
+Implements Task != Skill orchestration for Cloud/Local LLM agents:
   - Composite / multi-step tasks are decomposed into an ordered sequence of parameterized
     atomic `PlanStep`s instead of minting bespoke composite skills.
-  - Supports **per-step dynamic argument resolution** (`arg_resolver(step, live_world_state)`):
-    even if live state changes between Step 1 and Step 2, Step 2 re-reads Tier 0 live world
-    state to compute fresh runtime arguments!
-  - Live Vault visibility across steps: if Step 1 distills a missing pure atomic skill,
-    Step 2..N automatically hit the Vault immediately (`0ms` synthesis).
-  - Strict Fail-Fast: halts immediately on the first blocked/failed step.
+  - Supports **per-step dynamic argument resolution** (`arg_resolver(step, live_world_state)`).
+  - Atomic pre-validation across ALL steps via `DecisionGate` before Step 1 runs.
+  - Strictly checks `ExecutionCancelToken` and `signal_provider` (`RuntimeSignal`) before each step.
   - Zero Vault Bloat: NEVER writes a bespoke composite skill to the permanent Skill Vault.
 """
 
@@ -21,8 +18,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from .clarification import IntentAction, IntentClarificationGate
-from .guards import ExecutionCancelToken, is_world_estopped
+from .decision_gate import DecisionGate, IntentAction
+from .guards import ExecutionCancelToken, SignalProviderFn, is_signal_halted
 
 
 @dataclass
@@ -30,31 +27,31 @@ class PlanStep:
     """One atomic capability invocation inside a multi-step `COMPOSE` plan."""
     skill_id: str
     utterance: str = ""
-    decision: str = "REUSE"  # "REUSE" | "SYNTHESIZE"
+    decision: str = "REUSE"  # "REUSE" | "SYNTHESIZE" | "EXECUTE" | "HOLD_NO_OP" | "CLARIFY" | "REFUSE" | "ESTOP"
     args: List[str] = field(default_factory=list)
     symbol_refs: Dict[str, Any] = field(default_factory=dict)
     skill_title: str = ""
     skill_description: str = ""
     skill_scope: str = "atomic_reusable"
     cacheable: bool = True
+    requires_target: bool = False
+    target_id: Optional[str] = None
+    destination_entity_id: Optional[str] = None
 
 
 class PlanComposer:
     """
     Executes multi-step atomic plans cleanly on top of `InfalHarness` without creating
-    one-off composite skills or hardcoding multi-step coordinates.
+    one-off composite skills or embedding domain NLP heuristics.
     """
 
     def __init__(
         self,
         memory: Any = None,
-        intent_gate: Optional[IntentClarificationGate] = None,
-        *,
-        state_inspector: Optional[Callable[[Optional[Dict[str, Any]]], bool]] = None,
+        decision_gate: Optional[DecisionGate] = None,
     ) -> None:
         self.memory = memory
-        self.intent_gate = intent_gate
-        self.state_inspector = state_inspector
+        self.decision_gate = decision_gate
         self.composed_tasks_executed: int = 0
 
     def execute_plan(
@@ -64,11 +61,12 @@ class PlanComposer:
         step_executor: Callable[[PlanStep, int, int], Dict[str, Any]],
         *,
         world_state_provider: Optional[Callable[[], Dict[str, Any]]] = None,
+        signal_provider: Optional[SignalProviderFn] = None,
+        valid_entity_ids: Optional[Sequence[Any]] = None,
         arg_resolver: Optional[Callable[[PlanStep, Dict[str, Any]], Sequence[str]]] = None,
         fail_fast: bool = True,
         cancel_token: Optional[ExecutionCancelToken] = None,
         expected_generation: Optional[int] = None,
-        state_inspector: Optional[Callable[[Optional[Dict[str, Any]]], bool]] = None,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         total = len(steps)
@@ -83,74 +81,91 @@ class PlanComposer:
             }
 
         hold_step_indices: set[int] = set()
-        # Atomic pre-validation across ALL steps via IntentClarificationGate BEFORE Step 1 runs!
-        if self.intent_gate is not None:
-            init_state = world_state_provider() if world_state_provider is not None else (
-                self.memory.get_world_state().get("snapshot", {}) if self.memory is not None else {}
-            )
-            known_ents = init_state.get("objects") if isinstance(init_state, dict) else None
-            if goal_utterance:
-                gv = self.intent_gate.evaluate_utterance(goal_utterance, known_ents)
-                if (not gv.allowed) or gv.action == IntentAction.HOLD_NO_OP.value:
-                    return {
-                        "ok": gv.action == IntentAction.HOLD_NO_OP.value,
-                        "blocked": not gv.allowed,
-                        "runtime_estop_triggered": gv.action == IntentAction.ESTOP.value,
-                        "composed_plan": True,
-                        "step_count": total,
-                        "steps": [],
-                        "error_code": gv.code,
-                        "error": gv.reason,
-                        "clarification": gv.to_dict(),
-                        "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
-                    }
-            for s_idx, st in enumerate(steps, start=1):
-                if str(st.decision or "").strip().upper() == "CLARIFY" or not str(st.skill_id or "").strip():
+        # Atomic pre-validation across ALL steps via DecisionGate BEFORE Step 1 runs!
+        gate = self.decision_gate
+        for s_idx, st in enumerate(steps, start=1):
+            dec_up = str(st.decision or "EXECUTE").strip().upper()
+            if dec_up == "HOLD_NO_OP":
+                hold_step_indices.add(s_idx)
+                continue
+            step_payload: Dict[str, Any] = {
+                "decision": dec_up,
+                "skill_id": st.skill_id,
+                "requires_target": st.requires_target,
+            }
+            if st.target_id is not None:
+                step_payload["target_id"] = st.target_id
+            if st.destination_entity_id is not None:
+                step_payload["destination_entity_id"] = st.destination_entity_id
+            if gate is not None:
+                sv = gate.validate_decision(step_payload, valid_entity_ids, record_stats=False)
+                if not sv.allowed:
                     return {
                         "ok": False,
                         "blocked": True,
+                        "runtime_estop_triggered": sv.action == IntentAction.ESTOP.value or sv.code == "ADAPTER_CONTRACT_VIOLATION",
                         "composed_plan": True,
                         "step_count": total,
                         "steps": [],
-                        "error_code": "COMPOUND_STEP_CLARIFY_REQUIRED",
-                        "error": f"多步计划第 {s_idx} 步需要澄清或缺少技能 ID，整单提前拒绝（零动作）。",
+                        "error_code": sv.code,
+                        "error": f"多步计划第 {s_idx} 步未通过决策契约门禁：{sv.reason}（整单拒绝，零动作）。",
+                        "decision": sv.to_dict(),
                         "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
                     }
-                if st.utterance:
-                    sv = self.intent_gate.evaluate_utterance(st.utterance, known_ents, record_stats=False)
-                    if sv.action == IntentAction.HOLD_NO_OP.value:
-                        hold_step_indices.add(s_idx)
-                        continue
-                    if not sv.allowed:
-                        return {
-                            "ok": False,
-                            "blocked": True,
-                            "runtime_estop_triggered": sv.action == IntentAction.ESTOP.value,
-                            "composed_plan": True,
-                            "step_count": total,
-                            "steps": [],
-                            "error_code": sv.code,
-                            "error": f"多步计划第 {s_idx} 步未通过意图澄清门禁：{sv.reason}（整单拒绝，零动作）。",
-                            "clarification": sv.to_dict(),
-                            "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
-                        }
+            elif dec_up in ("CLARIFY", "REFUSE", "ESTOP") or not str(st.skill_id or "").strip():
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "runtime_estop_triggered": dec_up == "ESTOP",
+                    "composed_plan": True,
+                    "step_count": total,
+                    "steps": [],
+                    "error_code": "COMPOUND_STEP_CLARIFY_REQUIRED",
+                    "error": f"多步计划第 {s_idx} 步需要澄清或缺少技能 ID，整单提前拒绝（零动作）。",
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                }
 
         step_results: List[Dict[str, Any]] = []
         all_ok = True
         any_blocked = False
         any_estop = False
         reused_all = True
+        abort_code = ""
+        abort_error = ""
 
-        eff_inspector = state_inspector if state_inspector is not None else self.state_inspector
         for idx, step in enumerate(steps, start=1):
-            live_state = world_state_provider() if world_state_provider is not None else (
-                self.memory.get_world_state().get("snapshot", {}) if self.memory is not None else {}
-            )
-            if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or is_world_estopped(live_state, state_inspector=eff_inspector):
+            if cancel_token is not None and cancel_token.is_cancelled(expected_generation):
                 all_ok = False
                 any_blocked = True
                 any_estop = True
+                abort_code = "ABORT_ESTOP_ACTIVE"
+                abort_error = f"多步计划第 {idx} 步执行前被抢占取消。"
                 break
+            if signal_provider is not None:
+                try:
+                    raw_sig = signal_provider()
+                except Exception as exc:
+                    all_ok = False
+                    any_blocked = True
+                    any_estop = True
+                    abort_code = "ADAPTER_CONTRACT_VIOLATION"
+                    abort_error = f"ADAPTER_CONTRACT_VIOLATION: signal_provider 异常 ({type(exc).__name__})"
+                    break
+                halted, sig_err = is_signal_halted(raw_sig)
+                if sig_err is not None:
+                    all_ok = False
+                    any_blocked = True
+                    any_estop = True
+                    abort_code = "ADAPTER_CONTRACT_VIOLATION"
+                    abort_error = sig_err
+                    break
+                if halted:
+                    all_ok = False
+                    any_blocked = True
+                    any_estop = True
+                    abort_code = "ABORT_ESTOP_ACTIVE"
+                    abort_error = f"多步计划第 {idx} 步执行前检测到系统停机/急停锁存。"
+                    break
 
             if idx in hold_step_indices:
                 step_results.append({
@@ -168,6 +183,10 @@ class PlanComposer:
                 })
                 continue
 
+            live_state = world_state_provider() if world_state_provider is not None else (
+                self.memory.get_world_state().get("snapshot", {}) if self.memory is not None else {}
+            )
+
             # Per-step dynamic re-sensing: refresh live world state & re-resolve symbolic object refs BEFORE executing step!
             if arg_resolver is not None:
                 resolved_args = list(arg_resolver(step, live_state))
@@ -181,6 +200,9 @@ class PlanComposer:
                     skill_description=step.skill_description,
                     skill_scope=step.skill_scope,
                     cacheable=step.cacheable,
+                    requires_target=step.requires_target,
+                    target_id=step.target_id,
+                    destination_entity_id=step.destination_entity_id,
                 )
 
             st_t0 = time.monotonic()
@@ -216,7 +238,7 @@ class PlanComposer:
 
         self.composed_tasks_executed += 1
         elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
-        summary = {
+        summary: Dict[str, Any] = {
             "ok": all_ok,
             "blocked": any_blocked,
             "runtime_estop_triggered": any_estop,
@@ -228,6 +250,9 @@ class PlanComposer:
             "steps": step_results,
             "elapsed_ms": elapsed_ms,
         }
+        if abort_code:
+            summary["error_code"] = abort_code
+            summary["error"] = abort_error
 
         if self.memory is not None:
             try:

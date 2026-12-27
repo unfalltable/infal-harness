@@ -45,8 +45,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from .clarification import ClarificationVerdict, IntentClarificationGate
 from .composer import PlanComposer
+from .decision_gate import DecisionGate
 from .distillation import SkillDistiller
 from .governance import GovernanceKernelBridge
 from .guards import ExecutionGuardPipeline
@@ -1489,13 +1489,7 @@ class InfalHarness:
         embed_fn: Optional[Callable[[str], Sequence[float]]] = None,
         clarification_mode: str = "autonomous",
         *,
-        state_inspector: Optional[Callable[[Optional[Dict[str, Any]]], bool]] = None,
-        incident_extractor: Optional[Callable[[Optional[Dict[str, Any]]], Sequence[Any]]] = None,
         incident_error_code: str = "CRITICAL_INCIDENT_DETECTED",
-        domain_impossibility_rules: Optional[Sequence[Dict[str, Any]]] = None,
-        extra_keep_still_patterns: Optional[Sequence[str]] = None,
-        extra_keep_still_exclusions: Optional[Sequence[str]] = None,
-        extra_info_query_keywords: Optional[Sequence[str]] = None,
         self_target_error_code: str = "SELF_TARGET_CONFLICT",
     ) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
@@ -1516,25 +1510,16 @@ class InfalHarness:
         self.constitution = ConstitutionGovernor(
             self.constitution_file, self.profile_file, self.kernel, self.vault, governance=self.governance
         )
-        self.intent_gate = IntentClarificationGate(
-            domain_impossibility_rules=domain_impossibility_rules,
-            extra_keep_still_patterns=extra_keep_still_patterns,
-            extra_keep_still_exclusions=extra_keep_still_exclusions,
-            extra_info_query_keywords=extra_info_query_keywords,
-            self_target_error_code=self_target_error_code,
-        )
+        self.decision_gate = DecisionGate(self_target_error_code=self_target_error_code)
         self.distiller = SkillDistiller(self.vault, self.kernel, governance=self.governance)
         self.composer = PlanComposer(
             self.memory,
-            intent_gate=self.intent_gate,
-            state_inspector=state_inspector,
+            decision_gate=self.decision_gate,
         )
         self.guards = ExecutionGuardPipeline(
             max_retries=1,
             governance=self.governance,
-            intent_gate=self.intent_gate,
-            state_inspector=state_inspector,
-            incident_extractor=incident_extractor,
+            decision_gate=self.decision_gate,
             incident_error_code=incident_error_code,
         )
 
@@ -1543,7 +1528,7 @@ class InfalHarness:
             "memory": self.memory.stats(),
             "vault": self.vault.stats(),
             "governance_kernel": self.governance.stats(),
-            "intent_clarification": self.intent_gate.stats(),
+            "decision_gate": self.decision_gate.stats(),
             "clarification_mode": self.vault.clarification_mode,
             "distilled_count": self.distiller.distilled_count,
             "ephemeral_cleaned_count": self.distiller.ephemeral_cleaned_count,

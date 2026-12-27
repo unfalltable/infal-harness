@@ -19,12 +19,15 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from infal_harness import (  # noqa: E402
+    DecisionGate,
     ExecutionGuardPipeline,
     GENERAL_AGENT_ANTI_HARDCODING_PRESET,
     InfalHarness,
+    IntentAction,
     InterlockResult,
     PlanStep,
     PostVerifyResult,
+    RuntimeSignal,
     SkillScope,
     audit_no_hardcoded_literals,
 )
@@ -471,7 +474,7 @@ def main() -> int:
                 return InterlockResult(ok=True)
 
             def slip_verifier(ctx, pre, post):
-                if not post.get("held"):
+                if not world["held"]:
                     return PostVerifyResult(ok=False, should_retry=True, code="GRASP_SLIP_DETECTED", message="检测到夹爪打滑漏抓")
                 return PostVerifyResult(ok=True)
 
@@ -493,19 +496,20 @@ def main() -> int:
             pipe.add_pre_interlock("drop_guard", drop_interlock)
             pipe.add_post_verifier("grasp_slip", slip_verifier)
             pipe.set_before_retry(open_claw_before_retry)
+            sig_ok = lambda: RuntimeSignal(halted=False, epoch=1)
 
             # Case 1: Pre-interlock blocks with ZERO runner calls!
-            r_blk = pipe.execute_guarded({"release_z": 280, "support_z": 55}, mock_runner, world_snapshot_fn=lambda: dict(world))
+            r_blk = pipe.execute_guarded({"release_z": 280, "support_z": 55}, mock_runner, signal_provider=sig_ok)
             assert (not r_blk["ok"]) and r_blk["blocked"] and r_blk["error_code"] == "ESTOP_MIDAIR_DROP" and exec_calls["n"] == 0
 
             # Case 2: Transient 1-time slip -> before_retry opens claw, auto-retries, RECOVERS!
             world.update({"slip_remaining": 1, "held": False, "claw_open": True})
-            r_rec = pipe.execute_guarded({"release_z": 55, "support_z": 55}, mock_runner, world_snapshot_fn=lambda: dict(world))
+            r_rec = pipe.execute_guarded({"release_z": 55, "support_z": 55}, mock_runner, signal_provider=sig_ok)
             assert r_rec["ok"] and r_rec["retries"] == 1 and world["held"] is True and pre_retry_calls["n"] == 1
 
             # Case 3: Persistent slip (3x) -> retries once, STILL fails -> hard fail GRASP_SLIP_DETECTED!
             world.update({"slip_remaining": 3, "held": False, "claw_open": True})
-            r_fail = pipe.execute_guarded({"release_z": 55, "support_z": 55}, mock_runner, world_snapshot_fn=lambda: dict(world))
+            r_fail = pipe.execute_guarded({"release_z": 55, "support_z": 55}, mock_runner, signal_provider=sig_ok)
             assert (not r_fail["ok"]) and r_fail["blocked"] and r_fail["error_code"] == "GRASP_SLIP_DETECTED" and r_fail["retries"] == 1
             return "前置联锁零执行硬拦截 + 单次打滑闭环自动开爪重抓恢复 + 持续打滑拒报假成功"
         run_test("H11", "ExecutionGuardPipeline 可插拔前置联锁 + 闭环后验自检与自动重试", h11)
@@ -523,12 +527,12 @@ def main() -> int:
                     "always_slip",
                     lambda c, pre, post: PostVerifyResult(ok=False, should_retry=True, code="SLIP", message="持续打滑"),
                 )
-                r_cap = pipe_cap.execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=lambda: {"estop": False})
+                r_cap = pipe_cap.execute_guarded({}, lambda _c: {"ok": True}, signal_provider=lambda: RuntimeSignal(halted=False, epoch=1))
                 assert (not r_cap["ok"]) and r_cap["retries"] == 3, f"expected .infal hard retry cap=3, got: {r_cap}"
                 assert r_cap["governance_verdict"]["effective_cap"] == 3
 
                 # 2. Hardware E-stop active -> `.infal` governance kernel immediately aborts with 0 retries!
-                r_estop = pipe_cap.execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=lambda: {"estop": True})
+                r_estop = pipe_cap.execute_guarded({}, lambda _c: {"ok": True}, signal_provider=lambda: RuntimeSignal(halted=True, epoch=1))
                 assert (not r_estop["ok"]) and r_estop["retries"] == 0 and r_estop["error_code"] == "ABORT_ESTOP_ACTIVE"
                 gstats = h.governance.stats()
                 assert gstats["sealed"] is True and gstats["verdicts_issued"] >= 5
@@ -724,61 +728,54 @@ def main() -> int:
             return "默认领域无关预设精准拦截硬编码 `实体ID=\"ENT-998877\"`，放行纯参数化与单测字面量"
         run_test("H17", "默认领域无关反硬编码审计预设校验（实体 ID 防写死）", h17)
 
-        # H18: Built-in Generic E-Stop/Incident Gate + Pluggable Domain Inspector/Extractor Adapters
+        # H18: Strict RuntimeSignal Guard (Pre-Halt, Mid-Run Halt, New Incident Token, Epoch Reset, Custom Code)
         def h18():
-            from infal_harness import ExecutionGuardPipeline
             called = {"n": 0}
             def runner(_ctx):
                 called["n"] += 1
                 return {"ok": True}
 
-            # Part A: Domain-agnostic default pipeline inspects generic top-level `estop` & `incidents`
-            pipe_generic = ExecutionGuardPipeline(max_retries=1)
-            r_pre_g = pipe_generic.execute_guarded({}, runner, world_snapshot_fn=lambda: {"estop": True})
-            assert r_pre_g["ok"] is False and r_pre_g["error_code"] == "ABORT_ESTOP_ACTIVE" and "ESTOP_LATCHED" in r_pre_g["error"] and called["n"] == 0, f"generic pre estop leaked: {r_pre_g}"
+            # Part A: Pre-execution halted signal blocks with 0 runner calls
+            pipe = ExecutionGuardPipeline(max_retries=1)
+            r_pre = pipe.execute_guarded({}, runner, signal_provider=lambda: RuntimeSignal(halted=True, epoch=1))
+            assert r_pre["ok"] is False and r_pre["error_code"] == "ABORT_ESTOP_ACTIVE" and "ESTOP_LATCHED" in r_pre["error"] and called["n"] == 0, f"pre halt leaked: {r_pre}"
 
+            # Part B: New incident token during run blocks with CRITICAL_INCIDENT_DETECTED
             inc_box = {"calls": 0}
-            def snap_generic_incident():
+            def sig_incident():
                 inc_box["calls"] += 1
                 if inc_box["calls"] <= 2:
-                    return {"estop": False, "incidents": []}
-                return {"estop": False, "incidents": [{"reason": "UNEXPECTED_STATE_BREACH"}]}
-            r_inc_g = pipe_generic.execute_guarded({}, runner, world_snapshot_fn=snap_generic_incident)
-            assert r_inc_g["ok"] is False and r_inc_g["error_code"] == "CRITICAL_INCIDENT_DETECTED", f"generic incident faked ok: {r_inc_g}"
+                    return RuntimeSignal(halted=False, epoch=1, incident_tokens=())
+                return RuntimeSignal(halted=False, epoch=1, incident_tokens=("INC:UNEXPECTED_STATE_BREACH",))
+            r_inc = pipe.execute_guarded({}, runner, signal_provider=sig_incident)
+            assert r_inc["ok"] is False and r_inc["error_code"] == "CRITICAL_INCIDENT_DETECTED" and "UNEXPECTED_STATE_BREACH" in r_inc["error"], f"incident faked ok: {r_inc}"
 
-            # Part B: Domain-nested schema plugged cleanly via `state_inspector` & `incident_extractor`
-            pipe_adapter = ExecutionGuardPipeline(
-                max_retries=1,
-                state_inspector=lambda s: isinstance(s, dict) and bool((s.get("subsystem") or {}).get("locked")),
-                incident_extractor=lambda s: list((s or {}).get("domain_faults") or []) if isinstance(s, dict) else [],
-                incident_error_code="DOMAIN_FAULT_DETECTED",
-            )
-            called_b = {"n": 0}
-            def runner_b(_ctx):
-                called_b["n"] += 1
-                return {"ok": True}
-            r_pre_b = pipe_adapter.execute_guarded({}, runner_b, world_snapshot_fn=lambda: {"subsystem": {"locked": True}})
-            assert r_pre_b["ok"] is False and r_pre_b["error_code"] == "ABORT_ESTOP_ACTIVE" and called_b["n"] == 0, f"adapter pre estop leaked: {r_pre_b}"
-
+            # Part C: Custom incident_error_code + mid-run halt + epoch reset
+            pipe_custom = ExecutionGuardPipeline(max_retries=0, incident_error_code="DOMAIN_FAULT_DETECTED")
             mid_box = {"calls": 0}
-            def snap_mid_lock():
+            def sig_mid_halt():
                 mid_box["calls"] += 1
-                if mid_box["calls"] <= 2:
-                    return {"subsystem": {"locked": False}, "domain_faults": []}
-                return {"subsystem": {"locked": True}, "domain_faults": []}
-            r_mid = pipe_adapter.execute_guarded({}, runner_b, world_snapshot_fn=snap_mid_lock)
-            assert r_mid["ok"] is False and r_mid["error_code"] == "ABORT_ESTOP_ACTIVE" and r_mid.get("runtime_estop_triggered"), f"adapter mid lock faked ok: {r_mid}"
+                return RuntimeSignal(halted=(mid_box["calls"] > 2), epoch=1)
+            r_mid = pipe_custom.execute_guarded({}, runner, signal_provider=sig_mid_halt)
+            assert r_mid["ok"] is False and r_mid["error_code"] == "ABORT_ESTOP_ACTIVE" and r_mid.get("runtime_estop_triggered"), f"mid halt faked ok: {r_mid}"
 
-            fault_box = {"calls": 0}
-            def snap_domain_fault():
-                fault_box["calls"] += 1
-                if fault_box["calls"] <= 2:
-                    return {"subsystem": {"locked": False}, "domain_faults": []}
-                return {"subsystem": {"locked": False}, "domain_faults": [{"reason": "ENVELOPE_VIOLATION"}]}
-            r_cr = pipe_adapter.execute_guarded({}, runner_b, world_snapshot_fn=snap_domain_fault)
-            assert r_cr["ok"] is False and r_cr["error_code"] == "DOMAIN_FAULT_DETECTED", f"adapter fault faked ok: {r_cr}"
-            return "通用顶层 estop/incidents 闭环门禁 + 可插拔 state_inspector/incident_extractor 零业务侵入全通"
-        run_test("H18", "ExecutionGuardPipeline 通用急停/异常门禁与可插拔领域适配器", h18)
+            flt_box = {"calls": 0}
+            def sig_custom_fault():
+                flt_box["calls"] += 1
+                if flt_box["calls"] <= 2:
+                    return RuntimeSignal(halted=False, epoch=5, incident_tokens=())
+                return RuntimeSignal(halted=False, epoch=5, incident_tokens=("ENVELOPE_VIOLATION",))
+            r_cr = pipe_custom.execute_guarded({}, runner, signal_provider=sig_custom_fault)
+            assert r_cr["ok"] is False and r_cr["error_code"] == "DOMAIN_FAULT_DETECTED", f"custom fault faked ok: {r_cr}"
+
+            ep_box = {"calls": 0}
+            def sig_reset():
+                ep_box["calls"] += 1
+                return RuntimeSignal(halted=False, epoch=1 if ep_box["calls"] <= 2 else 2)
+            r_ep = pipe_custom.execute_guarded({}, runner, signal_provider=sig_reset)
+            assert r_ep["ok"] is False and r_ep["error_code"] == "STATE_EPOCH_RESET" and r_ep.get("epoch_changed") is True, f"epoch reset faked ok: {r_ep}"
+            return "强类型 RuntimeSignal 前置停机/运行中停机/新增事故令牌/自定义错误码/代次重置闭环全通"
+        run_test("H18", "ExecutionGuardPipeline 强类型 RuntimeSignal 停机/事故/代次重置门禁", h18)
 
         # H19: ExecutionCancelToken Preemptive Subprocess Kill + PlanComposer Mid-Plan Abort
         def h19():
@@ -871,518 +868,184 @@ def main() -> int:
                 return f"5D 歧义硬拦截(DISAMBIGUATION_OPEN) + SUPERVISED L2 未签字硬拦截 + 人类确认签字放行 (risk=L2, scans={st20['clarify_scans_total']}, blocked={st20['clarify_blocked_total']})"
         run_test("H20", "编译期强制五维语义消歧与 V2.1 L2 风险门禁 (infal clarify)", h20)
 
-        # H21: Mandatory Runtime IntentClarificationGate (Domain-Agnostic Core + Pluggable Domain Rules)
+        # H21: Pure Structured DecisionGate Contract (Cloud/Local LLM Decisions + Atomic COMPOSE + Entity ID Whitelist)
         def h21():
-            from infal_harness import IntentAction, IntentClarificationGate, PlanComposer
-            gate = IntentClarificationGate(
-                domain_impossibility_rules=[
-                    {
-                        "code": "CUSTOM_DOMAIN_IMPOSSIBLE",
-                        "keywords": ["穿越时间线"],
-                        "reason": "自定义领域不可行规则拦截（零动作）。",
-                    }
-                ],
-                extra_keep_still_patterns=[r"锁定当前状态"],
-            )
-            entities = [
-                {"id": "item_a", "name": "目标A", "aliases": ["对象甲"]},
-                {"id": "item_b", "name": "目标B", "aliases": ["对象乙"]},
-            ]
-            pipe = ExecutionGuardPipeline(max_retries=1, intent_gate=gate)
+            from infal_harness import PlanComposer
+            gate = DecisionGate()
+            valid_ids = ["item_a", "item_b"]
+            pipe = ExecutionGuardPipeline(max_retries=0, decision_gate=gate)
             ran = {"n": 0}
             def runner(_ctx):
                 ran["n"] += 1
                 return {"ok": True}
 
-            # 1) Prohibition, conditional, pluggable domain impossibility, unknown target, implicit fallback -> ALL 0 runner calls!
-            r_proh = pipe.execute_guarded({}, runner, utterance="千万不要操作目标A", known_entities=entities)
-            assert r_proh["ok"] is False and r_proh["error_code"] == "PROHIBITION_HONORED" and ran["n"] == 0, f"prohibition leaked: {r_proh}"
+            # 1) CLARIFY / REFUSE / ESTOP / implicit_fallback / unknown target / self-target / non-dict -> ALL 0 runner calls!
+            for payload, exp_code in [
+                ({"decision": "CLARIFY", "reason": "ambiguous"}, "CLARIFICATION_REQUIRED"),
+                ({"decision": "REFUSE", "reason": "prohibited"}, "INTENT_REFUSED"),
+                ({"decision": "ESTOP", "reason": "user halt"}, "ESTOP_PREEMPT_REQUESTED"),
+                ({"decision": "REUSE", "skill_id": "s1", "implicit_fallback": True}, "IMPLICIT_FALLBACK_FORBIDDEN"),
+                ({"decision": "REUSE", "skill_id": "s1", "requires_target": True}, "TARGET_ENTITY_MISSING"),
+                ({"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "ghost"}, "TARGET_ENTITY_NOT_FOUND"),
+                ({"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "ITEM_A", "destination_entity_id": "item_a"}, "SELF_TARGET_CONFLICT"),
+                ({"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "item_a", "destination_entity_id": "unknown_dst"}, "DESTINATION_ENTITY_NOT_FOUND"),
+                ("not_a_dict", "INVALID_DECISION_PAYLOAD"),
+                ({"decision": "COMPOSE", "steps": [{"decision": "REUSE", "skill_id": "s1"}, "bad"]}, "INVALID_DECISION_PAYLOAD"),
+            ]:
+                r = pipe.execute_guarded({}, runner, decision_payload=payload, valid_entity_ids=valid_ids)
+                assert r["ok"] is False and r["blocked"] is True and r["error_code"] == exp_code and ran["n"] == 0, f"failed {payload} -> {r}"
 
-            r_cond = pipe.execute_guarded({}, runner, utterance="如果出现未知事件，就处理目标A", known_entities=entities)
-            assert r_cond["ok"] is False and r_cond["error_code"] == "CONDITIONAL_OR_DEFERRED" and ran["n"] == 0, f"conditional leaked: {r_cond}"
-
-            r_dom = pipe.execute_guarded({}, runner, utterance="让目标A穿越时间线", known_entities=entities)
-            assert r_dom["ok"] is False and r_dom["error_code"] == "CUSTOM_DOMAIN_IMPOSSIBLE" and ran["n"] == 0, f"domain rule leaked: {r_dom}"
-
-            r_llm_ghost = pipe.execute_guarded(
+            # 2) Non-string entity ID (`10**5000`) -> Fail-Closed ADAPTER_CONTRACT_VIOLATION (NO ValueError!)
+            r_bad_id = pipe.execute_guarded(
                 {}, runner,
-                resolved_intent={"decision": "REUSE", "skill_id": "skill_process_item", "requires_target": True, "target_name": "幽灵目标"},
-                known_entities=entities,
+                decision_payload={"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "item_a"},
+                valid_entity_ids=[10 ** 5000],
             )
-            assert r_llm_ghost["ok"] is False and r_llm_ghost["error_code"] == "TARGET_OBJECT_NOT_FOUND" and ran["n"] == 0, f"ghost target leaked: {r_llm_ghost}"
+            assert r_bad_id["ok"] is False and r_bad_id["error_code"] == "ADAPTER_CONTRACT_VIOLATION" and ran["n"] == 0, f"bad entity id leaked: {r_bad_id}"
 
-            r_fb = pipe.execute_guarded(
+            # 3) Explicit HOLD_NO_OP -> ok=True with 0 runner calls!
+            r_hold = pipe.execute_guarded({}, runner, decision_payload={"decision": "HOLD_NO_OP"}, valid_entity_ids=valid_ids)
+            assert r_hold["ok"] is True and r_hold.get("action") == IntentAction.HOLD_NO_OP.value and ran["n"] == 0, f"hold ran: {r_hold}"
+
+            # 4) Valid distinct target -> destination passes cleanly!
+            r_ok = pipe.execute_guarded(
                 {}, runner,
-                resolved_intent={"decision": "REUSE", "skill_id": "skill_process_item", "implicit_fallback": True},
-                known_entities=entities,
+                decision_payload={"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "ITEM_A", "destination_entity_id": "item_b"},
+                valid_entity_ids=valid_ids,
             )
-            assert r_fb["ok"] is False and r_fb["error_code"] == "IMPLICIT_FALLBACK_FORBIDDEN" and ran["n"] == 0, f"implicit fallback leaked: {r_fb}"
+            assert r_ok["ok"] is True and ran["n"] == 1, f"valid decision blocked: {r_ok}"
 
-            # 2) Both generic & injected keep-still return ok=True HOLD_NO_OP with 0 runner calls!
-            r_hold = pipe.execute_guarded({}, runner, utterance="保持不动", known_entities=entities)
-            assert r_hold["ok"] is True and r_hold.get("action") == IntentAction.HOLD_NO_OP.value and ran["n"] == 0, f"keep-still ran: {r_hold}"
-            r_hold2 = pipe.execute_guarded({}, runner, utterance="锁定当前状态", known_entities=entities)
-            assert r_hold2["ok"] is True and r_hold2.get("action") == IntentAction.HOLD_NO_OP.value and ran["n"] == 0, f"custom keep-still ran: {r_hold2}"
-
-            # 3) Contrastive negation resolves pronoun "它" cleanly
-            v_con = gate.evaluate_utterance("不要把目标A移到甲区，把它移到乙区", entities)
-            assert v_con.allowed is True and "目标A" in v_con.sanitized_utterance and "乙区" in v_con.sanitized_utterance, f"contrastive failed: {v_con}"
-
-            # 4) PlanComposer atomically rejects multi-step plan BEFORE Step 1 if Step 2 requires clarification!
-            comp = PlanComposer(intent_gate=gate)
+            # 5) PlanComposer atomically rejects multi-step plan BEFORE Step 1 if Step 2 is CLARIFY, and skips HOLD_NO_OP steps!
+            comp = PlanComposer(decision_gate=gate)
             steps_ran = []
-            c_res = comp.execute_plan(
-                "先处理目标A，再处理幽灵目标",
-                [PlanStep(skill_id="skill_process_item", utterance="处理目标A"), PlanStep(skill_id="", decision="CLARIFY", utterance="处理幽灵目标")],
+            c_bad = comp.execute_plan(
+                "multi-step",
+                [PlanStep(skill_id="s1", decision="REUSE"), PlanStep(skill_id="", decision="CLARIFY")],
                 lambda st, i, n: (steps_ran.append(st.skill_id) or {"ok": True}),
-                world_state_provider=lambda: {"objects": entities},
+                valid_entity_ids=valid_ids,
             )
-            assert c_res["ok"] is False and c_res.get("blocked") is True and len(steps_ran) == 0, f"composer ran step 1 before rejecting bad step 2: {c_res}"
-            gs = gate.stats()
-            assert gs["evaluated_count"] >= 8 and gs["blocked_count"] >= 5, f"intent gate stats missing: {gs}"
-            return f"禁止/条件/可插拔领域不可行/幻觉目标/隐式兜底 0 执行硬拒 + 保静 HOLD_NO_OP + 指代消歧 + 整单前置拒执 (eval={gs['evaluated_count']}, blocked={gs['blocked_count']})"
-        run_test("H21", "运行期强制 IntentClarificationGate（领域无关内核 + 可插拔领域规则）", h21)
-
-        # H22: Strict Boundary Hardening (11 QA Edge Cases: Empty Entities, Mismatched ID/Name, Non-Dict Payloads,
-        #      Step-Level Hold, Second Snapshot & Post-Retry E-Stop, Multi-Mode E-Stop, Rolling Incident Buffers)
-        def h22():
-            from infal_harness import IntentClarificationGate, PlanComposer, PlanStep, PostVerifyResult
-            gate = IntentClarificationGate()
-            ents = [{"id": "item_a", "name": "目标A", "aliases": ["对象甲"]}]
-            pipe = ExecutionGuardPipeline(max_retries=1, intent_gate=gate)
-            calls = {"n": 0}
-            def runner(_ctx):
-                calls["n"] += 1
-                return {"ok": True}
-
-            # 1-3: Target entity edge cases (empty live list, mismatched ID+name, junk target_obj)
-            r1 = pipe.execute_guarded({}, runner, resolved_intent={"skill_id": "s1", "requires_target": True, "target_id": "item_a"}, known_entities=[])
-            assert r1["ok"] is False and r1["error_code"] == "TARGET_OBJECT_NOT_FOUND" and calls["n"] == 0, f"empty list leaked: {r1}"
-            r2 = pipe.execute_guarded({}, runner, resolved_intent={"skill_id": "s1", "requires_target": True, "target_id": "bogus_id", "target_name": "目标A"}, known_entities=ents)
-            assert r2["ok"] is False and r2["error_code"] == "TARGET_OBJECT_NOT_FOUND" and calls["n"] == 0, f"unknown id + known name leaked: {r2}"
-            r3 = pipe.execute_guarded({}, runner, resolved_intent={"skill_id": "s1", "requires_target": True, "target_obj": {"foo": "bar"}}, known_entities=ents)
-            assert r3["ok"] is False and r3["error_code"] == "TARGET_OBJECT_MISSING" and calls["n"] == 0, f"junk target_obj leaked: {r3}"
-
-            # 4-6: Non-dict resolved_intent, non-dict step 2, string steps
-            r4 = pipe.execute_guarded({}, runner, resolved_intent="not_a_dict", known_entities=ents)
-            assert r4["ok"] is False and r4["error_code"] == "INVALID_INTENT_PAYLOAD" and calls["n"] == 0, f"non-dict intent leaked: {r4}"
-            r5 = pipe.execute_guarded({}, runner, resolved_intent={"decision": "COMPOSE", "steps": [{"skill_id": "s1"}, "bad_step"]}, known_entities=ents)
-            assert r5["ok"] is False and r5["error_code"] == "INVALID_INTENT_PAYLOAD" and calls["n"] == 0, f"non-dict step2 leaked: {r5}"
-            r6 = pipe.execute_guarded({}, runner, resolved_intent={"decision": "COMPOSE", "steps": "not_a_list"}, known_entities=ents)
-            assert r6["ok"] is False and r6["error_code"] == "INVALID_INTENT_PAYLOAD" and calls["n"] == 0, f"string steps leaked: {r6}"
-
-            # 7: Step-level HOLD_NO_OP in PlanComposer MUST NOT invoke step_executor
-            comp = PlanComposer(intent_gate=gate)
-            step_calls = []
+            assert c_bad["ok"] is False and c_bad["blocked"] is True and steps_ran == [], f"composer ran step 1 on invalid plan: {c_bad}"
             c_hold = comp.execute_plan(
-                "执行步骤",
-                [PlanStep(skill_id="s1", utterance="保持不动")],
-                lambda st, i, n: (step_calls.append(i) or {"ok": True}),
+                "hold-step",
+                [PlanStep(skill_id="s1", decision="HOLD_NO_OP")],
+                lambda st, i, n: (steps_ran.append(st.skill_id) or {"ok": True}),
+                valid_entity_ids=valid_ids,
             )
-            assert c_hold["ok"] is True and c_hold["blocked"] is False and step_calls == [], f"step hold called executor: {c_hold} {step_calls}"
+            assert c_hold["ok"] is True and steps_ran == [], f"composer ran HOLD_NO_OP step: {c_hold}"
+            gs = gate.stats()
+            assert gs["evaluated_count"] >= 12 and gs["contract_violation_count"] >= 1
+            return f"纯结构化 DecisionGate 全通：拒绝/澄清/隐式兜底/自指/10**5000 实体违约零执行拦截 + HOLD_NO_OP 保静 + COMPOSE 原子前审 (eval={gs['evaluated_count']})"
+        run_test("H21", "纯结构化 DecisionGate 决策契约与 PlanComposer 原子前审门禁", h21)
 
-            # 8: E-stop active on second pre-execution snapshot (after Phase 1) -> 0 runner calls!
-            s8 = {"k": 0}
-            def snap_second_estop():
-                s8["k"] += 1
-                return {"estop": False} if s8["k"] == 1 else {"estop": True}
-            r8 = pipe.execute_guarded({}, runner, world_snapshot_fn=snap_second_estop)
-            assert r8["ok"] is False and r8["error_code"] == "ABORT_ESTOP_ACTIVE" and calls["n"] == 0, f"2nd pre-exec estop ran runner: {r8} calls={calls['n']}"
+        # H22: Multiset Incident Preservation, Rolling Window, Phase-0 Transient Incidents, Pre-Retry Reset & Continuous Baseline
+        def h22():
+            # 1) Duplicate identical tokens added simultaneously -> BOTH preserved in `new_incidents` (multiset count=2)!
+            c1 = {"n": 0}
+            k1 = {"k": 0}
+            def sig_dup():
+                k1["k"] += 1
+                if k1["k"] == 1:
+                    return RuntimeSignal(halted=False, epoch=1, incident_tokens=())
+                return RuntimeSignal(halted=False, epoch=1, incident_tokens=("REPEATED", "REPEATED"))
+            r_dup = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {}, lambda _c: (c1.update({"n": c1["n"] + 1}) or {"ok": True}),
+                signal_provider=sig_dup,
+                baseline_signal=RuntimeSignal(halted=False, epoch=1, incident_tokens=()),
+            )
+            assert r_dup["ok"] is False and r_dup["error_code"] == "CRITICAL_INCIDENT_DETECTED" and c1["n"] == 0, f"dup failed: {r_dup}"
+            assert len(r_dup.get("new_incidents") or []) == 2, f"expected multiset len=2, got: {r_dup.get('new_incidents')}"
 
-            # 9: E-stop latched during before_retry -> 1 runner call total (NO 2nd call)!
-            retry_calls = {"n": 0}
-            estop_box = {"latched": False}
-            pipe_r = ExecutionGuardPipeline(max_retries=1)
-            pipe_r.add_post_verifier("fail_once", lambda c, pre, post: PostVerifyResult(ok=False, should_retry=True, code="RETRY_ME", message="retry"))
-            pipe_r.set_before_retry(lambda c, v, a: estop_box.update({"latched": True}))
-            r9 = pipe_r.execute_guarded({}, lambda _c: (retry_calls.update({"n": retry_calls["n"] + 1}) or {"ok": True}), world_snapshot_fn=lambda: {"estop": estop_box["latched"]})
-            assert r9["ok"] is False and r9["error_code"] == "ABORT_ESTOP_ACTIVE" and retry_calls["n"] == 1, f"before_retry estop ran 2nd time: {r9} calls={retry_calls['n']}"
+            # 2) Rolling fixed-window shift drops oldest front token and appends newest tail token -> detects exact new token!
+            k2 = {"k": 0}
+            def sig_roll():
+                k2["k"] += 1
+                if k2["k"] <= 2:
+                    return RuntimeSignal(halted=False, epoch=1, incident_tokens=tuple(f"OLD_{i}" for i in range(1, 11)))
+                return RuntimeSignal(halted=False, epoch=1, incident_tokens=tuple(f"OLD_{i}" for i in range(2, 11)) + ("NEW_BREACH_11",))
+            r_roll = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, signal_provider=sig_roll)
+            assert r_roll["ok"] is False and r_roll.get("new_incidents") == ["NEW_BREACH_11"], f"rolling shift wrong: {r_roll}"
 
-            # 10: Inactive halt_mode="NORMAL" MUST NOT mask active estop_mode="HOLD_BRAKE"
-            r10 = pipe.execute_guarded({}, runner, world_snapshot_fn=lambda: {"halt_mode": "NORMAL", "estop_mode": "HOLD_BRAKE"})
-            assert r10["ok"] is False and r10["error_code"] == "ABORT_ESTOP_ACTIVE" and calls["n"] == 0, f"halt_mode masked estop_mode: {r10}"
+            # 3) Transient Phase-0 incident cleared before Phase-2 -> STILL aborts with 0 runner calls!
+            c3 = {"n": 0}
+            k3 = {"k": 0}
+            def sig_trans():
+                k3["k"] += 1
+                if k3["k"] == 1:
+                    return RuntimeSignal(halted=False, epoch=1, incident_tokens=("TRANSIENT_P0",))
+                return RuntimeSignal(halted=False, epoch=1, incident_tokens=())
+            r_trans = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                {}, lambda _c: (c3.update({"n": c3["n"] + 1}) or {"ok": True}),
+                signal_provider=sig_trans,
+                baseline_signal=RuntimeSignal(halted=False, epoch=1, incident_tokens=()),
+            )
+            assert r_trans["ok"] is False and c3["n"] == 0 and r_trans.get("new_incidents") == ["TRANSIENT_P0"], f"transient missed: {r_trans}"
 
-            # 11: Rolling fixed-capacity incidents shift while fault_events stays unchanged -> MUST detect exact new incident!
-            roll = {"k": 0}
-            def snap_rolling():
-                roll["k"] += 1
-                if roll["k"] <= 2:
-                    return {
-                        "estop": False,
-                        "incidents": [{"seq": i, "reason": f"OLD_{i}"} for i in range(1, 11)],
-                        "fault_events": [{"seq": 1, "reason": "OLD_UNRELATED_FAULT"}],
-                    }
-                return {
-                    "estop": False,
-                    "incidents": [{"seq": i, "reason": f"OLD_{i}"} for i in range(2, 11)] + [{"seq": 11, "reason": "NEW_ROLLING_BREACH"}],
-                    "fault_events": [{"seq": 1, "reason": "OLD_UNRELATED_FAULT"}],
-                }
-            r11 = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_rolling)
-            assert r11["ok"] is False and r11["error_code"] == "CRITICAL_INCIDENT_DETECTED" and "NEW_ROLLING_BREACH" in r11["error"], f"rolling incident missed or misattributed: {r11}"
-            return "11 项严苛边界全通：空实体/ID冲突/非对象载荷/单步保静/二检与重试前急停/多模式不遮蔽/滚动事件窗精确归因"
-        run_test("H22", "11 项高危边界门禁回归（契约严格校验 + 二次急停复检 + 分流滚动事件精准归因）", h22)
+            # 4) Epoch reset with identical token reappearing -> STILL detected & marks epoch_changed=True!
+            k4 = {"k": 0}
+            def sig_ep_same():
+                k4["k"] += 1
+                return RuntimeSignal(halted=False, epoch=1 if k4["k"] <= 2 else 2, incident_tokens=("SAME_TOK",))
+            r_eps = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, signal_provider=sig_ep_same)
+            assert r_eps["ok"] is False and r_eps.get("epoch_changed") is True and r_eps.get("new_incidents") == ["SAME_TOK"], f"same token across epoch missed: {r_eps}"
 
-        # H23: f353 Canonical Entity Self-Target Conflict + Mid-Flight Epoch Reset + Multi-Stream Incident Aggregation
+            # 5) Pre-retry epoch reset (without halt) stops before 2nd runner call!
+            c5 = {"n": 0}
+            st5 = {"epoch": 1}
+            pipe5 = ExecutionGuardPipeline(max_retries=1)
+            pipe5.add_post_verifier("fail_once", lambda c, pre, post: PostVerifyResult(ok=False, should_retry=True, code="RETRY", message="retry"))
+            pipe5.set_before_retry(lambda c, v, a: st5.update({"epoch": 2}))
+            r5 = pipe5.execute_guarded(
+                {}, lambda _c: (c5.update({"n": c5["n"] + 1}) or {"ok": True}),
+                signal_provider=lambda: RuntimeSignal(halted=False, epoch=st5["epoch"]),
+            )
+            assert r5["ok"] is False and r5["error_code"] == "STATE_EPOCH_RESET" and c5["n"] == 1 and r5.get("epoch_changed") is True, f"pre-retry reset ran 2nd time: {r5}"
+            return "Multiset 重复记录完整保留(len=2) + 滚动窗精准差分 + Phase0 瞬态留痕 + 跨代次同令牌复现拦截 + 重试前换代零二次执行"
+        run_test("H22", "Multiset 重复事故计数 + 滚动窗 + Phase0 瞬态留痕 + 重试前换代守卫", h22)
+
+        # H23: Strict Fail-Closed RuntimeSignal Adapter Contract Gate (Zero Execution on Malformed Payloads)
         def h23():
-            from infal_harness import IntentClarificationGate
-            gate = IntentClarificationGate()
-            ents = [
-                {"id": "id-a", "name": "实体甲", "aliases": ["甲方"]},
-                {"id": "id-b", "name": "实体乙", "aliases": ["乙方"]},
-            ]
-            pipe = ExecutionGuardPipeline(max_retries=0, intent_gate=gate)
-            calls = {"n": 0}
+            called = {"n": 0}
             def runner(_ctx):
-                calls["n"] += 1
+                called["n"] += 1
                 return {"ok": True}
-
-            # 1) Canonical self-target checks: exact ID, uppercase ID-A, unique alias 甲方, and reverse destination alias!
-            for bad_intent in [
-                {"skill_id": "s1", "requires_target": True, "target_id": "id-a", "destination_entity_id": "id-a"},
-                {"skill_id": "s1", "requires_target": True, "target_id": "ID-A", "destination_entity_id": "id-a"},
-                {"skill_id": "s1", "requires_target": True, "target_name": "甲方", "destination_entity_id": "id-a"},
-                {"skill_id": "s1", "requires_target": True, "target_id": "id-a", "destination_entity_id": "ID-A"},
-                {"skill_id": "s1", "requires_target": True, "target_id": "id-a", "destination_name": "甲方"},
-            ]:
-                r = pipe.execute_guarded({}, runner, resolved_intent=bad_intent, known_entities=ents)
-                assert r["ok"] is False and r["blocked"] is True and r["error_code"] == "SELF_TARGET_CONFLICT" and calls["n"] == 0, f"self-target leaked: {bad_intent} -> {r}"
-
-            # 2) Distinct canonical entities MUST still be allowed across case & aliases!
-            for ok_intent in [
-                {"skill_id": "s1", "requires_target": True, "target_id": "id-a", "destination_entity_id": "id-b"},
-                {"skill_id": "s1", "requires_target": True, "target_id": "ID-A", "destination_entity_id": "id-b"},
-                {"skill_id": "s1", "requires_target": True, "target_name": "甲方", "destination_entity_id": "id-b"},
-            ]:
-                before = calls["n"]
-                r = pipe.execute_guarded({}, runner, resolved_intent=ok_intent, known_entities=ents)
-                assert r["ok"] is True and calls["n"] == before + 1, f"distinct entity wrongly blocked: {ok_intent} -> {r}"
-
-            # 3) Mid-flight epoch reset with identical same-second event MUST still fail closed (NEVER masked)!
-            ep_idx = {"k": 0}
-            def snap_reset_same_evt():
-                ep_idx["k"] += 1
-                if ep_idx["k"] <= 2:
-                    return {"epoch": 1, "estop": False, "incidents": [{"seq": 1, "time": "12:00:00", "reason": "IDENTICAL_BREACH"}]}
-                return {"epoch": 2, "estop": False, "incidents": [{"seq": 1, "time": "12:00:00", "reason": "IDENTICAL_BREACH"}]}
-            r_ep = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_reset_same_evt)
-            assert r_ep["ok"] is False and r_ep["blocked"] is True and r_ep["error_code"] == "CRITICAL_INCIDENT_DETECTED" and "IDENTICAL_BREACH" in r_ep["error"], f"epoch reset masked incident: {r_ep}"
-
-            # 4) Mid-flight epoch reset with empty post incidents MUST still fail closed with STATE_EPOCH_RESET!
-            ep_empty = {"k": 0}
-            def snap_reset_empty():
-                ep_empty["k"] += 1
-                return {"epoch": 1, "estop": False, "incidents": []} if ep_empty["k"] <= 2 else {"epoch": 2, "estop": False, "incidents": []}
-            r_epe = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_reset_empty)
-            assert r_epe["ok"] is False and r_epe["blocked"] is True and r_epe["error_code"] == "STATE_EPOCH_RESET", f"empty epoch reset allowed: {r_epe}"
-
-            # 5) Simultaneous multi-stream new incidents MUST report BOTH reasons (ordered chronologically by seq)!
-            sim_idx = {"k": 0}
-            def snap_multi():
-                sim_idx["k"] += 1
-                if sim_idx["k"] <= 2:
-                    return {"epoch": 1, "estop": False, "incidents": [], "fault_events": []}
-                return {
-                    "epoch": 1,
-                    "estop": False,
-                    "incidents": [{"seq": 12, "reason": "STREAM_A_LATER_CRASH"}],
-                    "fault_events": [{"seq": 11, "reason": "STREAM_B_EARLIER_DROP"}],
-                }
-            r_multi = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_multi)
-            assert r_multi["ok"] is False and "STREAM_A_LATER_CRASH" in r_multi["error"] and "STREAM_B_EARLIER_DROP" in r_multi["error"], f"multi-stream reason omitted: {r_multi}"
-            assert r_multi["error"].index("STREAM_B_EARLIER_DROP") < r_multi["error"].index("STREAM_A_LATER_CRASH"), f"chronological seq order broken: {r_multi['error']}"
-            return "规范实体ID(大小写+别名)自指冲突全拦 + 跨重置代次同秒复现事件/空重置 Fail-Closed + 多流并发事件按全局序号全量归因"
-        run_test("H23", "规范实体自指判重 + 跨重置代次门禁 + 多流并发事件全量归因回归", h23)
-
-        # H24: c14a Boundary Regressions (Destination ID/Alias Mismatch, Shared Ambiguous Alias, Float Seq Order, Concurrent E-Stop+Reset Events)
-        def h24():
-            from infal_harness import IntentClarificationGate
-            gate = IntentClarificationGate()
-            ents = [
-                {"id": "id-a", "name": "实体甲", "aliases": ["甲方", "共享别名"]},
-                {"id": "id-b", "name": "实体乙", "aliases": ["乙方", "共享别名"]},
-            ]
-            pipe = ExecutionGuardPipeline(max_retries=0, intent_gate=gate)
-            calls = {"n": 0}
-            def runner(_ctx):
-                calls["n"] += 1
-                return {"ok": True}
-
-            # P2: Destination id points to id-b while destination_name points to 甲方 (id-a) -> MUST reject!
-            r_mis = pipe.execute_guarded(
-                {}, runner,
-                resolved_intent={"skill_id": "s1", "requires_target": True, "target_id": "id-a", "destination_entity_id": "id-b", "destination_name": "甲方"},
-                known_entities=ents,
-            )
-            assert r_mis["ok"] is False and r_mis["error_code"] == "DESTINATION_ENTITY_MISMATCH" and calls["n"] == 0, f"mismatched dest leaked: {r_mis}"
-
-            # P3: Target alias matches BOTH id-a and id-b (ambiguous) -> MUST reject!
-            r_amb = pipe.execute_guarded(
-                {}, runner,
-                resolved_intent={"skill_id": "s1", "requires_target": True, "target_name": "共享别名", "destination_entity_id": "id-a"},
-                known_entities=ents,
-            )
-            assert r_amb["ok"] is False and r_amb["error_code"] == "AMBIGUOUS_TARGET_ENTITY" and calls["n"] == 0, f"ambiguous target leaked: {r_amb}"
-
-            # Control: shared alias disambiguated by explicit target_id="id-a" -> destination="id-b" MUST still pass!
-            r_dis = pipe.execute_guarded(
-                {}, runner,
-                resolved_intent={"skill_id": "s1", "requires_target": True, "target_id": "id-a", "target_name": "共享别名", "destination_entity_id": "id-b"},
-                known_entities=ents,
-            )
-            assert r_dis["ok"] is True and calls["n"] == 1, f"disambiguated shared alias blocked: {r_dis}"
-
-            # P1: Float sequence numbers 1.9 and 1.1 MUST sort 1.1 before 1.9!
-            f_idx = {"k": 0}
-            def snap_float_seq():
-                f_idx["k"] += 1
-                if f_idx["k"] <= 2:
-                    return {"epoch": 1, "estop": False, "incidents": [], "fault_events": []}
-                return {
-                    "epoch": 1,
-                    "estop": False,
-                    "incidents": [{"seq": 1.9, "reason": "EVT_1_9"}],
-                    "fault_events": [{"seq": 1.1, "reason": "EVT_1_1"}],
-                }
-            r_flt = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_float_seq)
-            assert r_flt["ok"] is False and r_flt["error"].index("EVT_1_1") < r_flt["error"].index("EVT_1_9"), f"float seq sort wrong: {r_flt['error']}"
-
-            # P4: Concurrent E-stop + epoch reset + new events MUST return ABORT_ESTOP_ACTIVE AND preserve new_incidents + reasons!
-            c_idx = {"k": 0}
-            def snap_estop_reset_evts():
-                c_idx["k"] += 1
-                if c_idx["k"] <= 2:
-                    return {"epoch": 1, "estop": False, "incidents": []}
-                return {"epoch": 2, "estop": True, "incidents": [{"seq": 5, "reason": "CONCURRENT_DROP_REASON"}]}
-            r_con = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_estop_reset_evts)
-            assert r_con["ok"] is False and r_con["error_code"] == "ABORT_ESTOP_ACTIVE" and "CONCURRENT_DROP_REASON" in r_con["error"], f"concurrent estop dropped event reason: {r_con}"
-            assert len(r_con.get("new_incidents") or []) == 1 and r_con.get("epoch_changed") is True, f"concurrent estop missing new_incidents/epoch: {r_con}"
-            return "目的地 ID/别名错配硬拒 + 共享模糊别名歧义硬拒 + 浮点 seq 精确排序 + 急停并发重置完整保留异常事件与原因"
-        run_test("H24", "目的地错配/共享别名歧义拦截 + 浮点序号排序 + 急停并发事件留痕回归", h24)
-
-        # H25: b58b Regressions — Huge arbitrary-precision int seq (10**309) zero OverflowError + Continuous baseline_snapshot TOCTOU guard
-        def h25():
-            # 1) B13: seq=10**309 and seq=10**309 - 1 MUST sort cleanly without OverflowError!
-            big = 10 ** 309
-            b13_idx = {"k": 0}
-            def snap_big_seq():
-                b13_idx["k"] += 1
-                if b13_idx["k"] <= 2:
-                    return {"epoch": 1, "estop": False, "incidents": [], "fault_events": []}
-                return {
-                    "epoch": 1,
-                    "estop": False,
-                    "incidents": [{"seq": big, "reason": "HUGE_SECOND"}],
-                    "fault_events": [{"seq": big - 1, "reason": "HUGE_FIRST"}],
-                }
-            r_big = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_big_seq)
-            assert r_big["ok"] is False and r_big["error_code"] == "CRITICAL_INCIDENT_DETECTED", f"huge seq failed: {r_big}"
-            assert r_big["error"].index("HUGE_FIRST") < r_big["error"].index("HUGE_SECOND"), f"huge seq order wrong: {r_big['error']}"
-
-            # 2) B14: seq=10**309 + concurrent E-stop MUST return structured ABORT_ESTOP_ACTIVE with incident preserved (NO OverflowError!)
-            b14_idx = {"k": 0}
-            def snap_big_estop():
-                b14_idx["k"] += 1
-                if b14_idx["k"] <= 2:
-                    return {"epoch": 1, "estop": False, "incidents": []}
-                return {"epoch": 1, "estop": True, "incidents": [{"seq": big, "reason": "HUGE_ESTOP_INC"}]}
-            r_be = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_big_estop)
-            assert r_be["ok"] is False and r_be["error_code"] == "ABORT_ESTOP_ACTIVE" and "HUGE_ESTOP_INC" in r_be["error"], f"huge seq estop failed: {r_be}"
-
-            # 3) Continuous baseline_snapshot closes TOCTOU gap: incident or reset occurring BEFORE execute_guarded starts MUST abort with 0 runner calls!
-            calls = {"n": 0}
-            baseline = {"epoch": 3, "estop": False, "incidents": []}
-            live_after_gap = {"epoch": 3, "estop": False, "incidents": [{"seq": 9, "reason": "GAP_DROP_INCIDENT"}]}
-            r_gap = ExecutionGuardPipeline(max_retries=0).execute_guarded(
-                {},
-                lambda _c: (calls.update({"n": calls["n"] + 1}) or {"ok": True}),
-                world_snapshot_fn=lambda: live_after_gap,
-                baseline_snapshot=baseline,
-            )
-            assert r_gap["ok"] is False and r_gap["blocked"] is True and r_gap["error_code"] == "CRITICAL_INCIDENT_DETECTED" and calls["n"] == 0, f"baseline TOCTOU leaked incident: {r_gap}"
-
-            live_reset_gap = {"epoch": 4, "estop": False, "incidents": []}
-            r_rgap = ExecutionGuardPipeline(max_retries=0).execute_guarded(
-                {},
-                lambda _c: (calls.update({"n": calls["n"] + 1}) or {"ok": True}),
-                world_snapshot_fn=lambda: live_reset_gap,
-                baseline_snapshot=baseline,
-            )
-            assert r_rgap["ok"] is False and r_rgap["blocked"] is True and r_rgap["error_code"] == "STATE_EPOCH_RESET" and calls["n"] == 0, f"baseline TOCTOU leaked reset: {r_rgap}"
-            return "10**309 超大整数序号零 OverflowError 精准排序与并发急停留痕 + 连续 baseline_snapshot 零执行堵死 TOCTOU 窗口"
-        run_test("H25", "10**309 超大整数序号无溢出排序 + 连续事务基线防 TOCTOU 回归", h25)
-
-        # H26: 6fad Regressions — Partial baseline_snapshot missing `epoch` MUST NOT erase live epoch reset detection,
-        #      4301-digit int (`10**4300`) safe serialization (no ValueError), cleared-and-reappeared incident, & pre-retry incident/reset guard
-        def h26():
-            # 1) Partial baseline_snapshot (missing `epoch`) + live_pre epoch=1 -> post epoch=2 (identical breach & empty reset)
-            idx1 = {"k": 0}
-            def snap_ident():
-                idx1["k"] += 1
-                if idx1["k"] <= 2:
-                    return {"epoch": 1, "estop": False, "incidents": [{"seq": 1, "reason": "IDENTICAL_BREACH"}]}
-                return {"epoch": 2, "estop": False, "incidents": [{"seq": 1, "reason": "IDENTICAL_BREACH"}]}
-            r1 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
-                {}, lambda _c: {"ok": True},
-                world_snapshot_fn=snap_ident,
-                baseline_snapshot={"estop": False, "incidents": [{"seq": 1, "reason": "IDENTICAL_BREACH"}]},
-            )
-            assert r1["ok"] is False and r1["error_code"] == "CRITICAL_INCIDENT_DETECTED" and r1.get("epoch_changed") is True, f"partial baseline masked breach: {r1}"
-
-            idx2 = {"k": 0}
-            def snap_empty_ep():
-                idx2["k"] += 1
-                return {"epoch": 1, "estop": False, "incidents": []} if idx2["k"] <= 2 else {"epoch": 2, "estop": False, "incidents": []}
-            r2 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
-                {}, lambda _c: {"ok": True},
-                world_snapshot_fn=snap_empty_ep,
-                baseline_snapshot={"estop": False, "incidents": []},
-            )
-            assert r2["ok"] is False and r2["error_code"] == "STATE_EPOCH_RESET" and r2.get("epoch_changed") is True, f"partial baseline masked empty reset: {r2}"
-
-            # 2) Cleared-and-reappeared event across baseline -> live_pre ([]) -> post ([E])
-            idx3 = {"k": 0}
-            def snap_reappear():
-                idx3["k"] += 1
-                if idx3["k"] <= 2:
-                    return {"epoch": 1, "estop": False, "incidents": []}
-                return {"epoch": 1, "estop": False, "incidents": [{"seq": 1, "reason": "REAPPEARED_E"}]}
-            r3 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
-                {}, lambda _c: {"ok": True},
-                world_snapshot_fn=snap_reappear,
-                baseline_snapshot={"epoch": 1, "estop": False, "incidents": [{"seq": 1, "reason": "REAPPEARED_E"}]},
-            )
-            assert r3["ok"] is False and r3["error_code"] == "CRITICAL_INCIDENT_DETECTED" and "REAPPEARED_E" in r3["error"], f"reappeared event missed: {r3}"
-
-            # 3) 4301-digit integer (`10**4300`) MUST NOT trigger CPython ValueError in json/repr!
-            huge4301 = 10 ** 4300
-            idx4 = {"k": 0}
-            def snap_4301():
-                idx4["k"] += 1
-                if idx4["k"] <= 2:
-                    return {"epoch": 1, "estop": False, "incidents": []}
-                return {"epoch": 1, "estop": True, "incidents": [{"seq": huge4301, "reason": "HUGE_4301_OK"}]}
-            r4 = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_4301)
-            assert r4["ok"] is False and r4["error_code"] == "ABORT_ESTOP_ACTIVE" and "HUGE_4301_OK" in r4["error"], f"4301-digit int failed: {r4}"
-
-            # 4) Pre-retry new incident or epoch reset (WITHOUT estop) during before_retry MUST stop before 2nd runner call!
-            rcalls = {"n": 0}
-            st_r = {"epoch": 1, "incidents": []}
-            pipe_r = ExecutionGuardPipeline(max_retries=1)
-            pipe_r.add_post_verifier("fail_once", lambda c, pre, post: PostVerifyResult(ok=False, should_retry=True, code="RETRY", message="retry"))
-            pipe_r.set_before_retry(lambda c, v, a: st_r.update({"epoch": 2}))
-            r5 = pipe_r.execute_guarded(
-                {},
-                lambda _c: (rcalls.update({"n": rcalls["n"] + 1}) or {"ok": True}),
-                world_snapshot_fn=lambda: {"epoch": st_r["epoch"], "estop": False, "incidents": list(st_r["incidents"])},
-            )
-            assert r5["ok"] is False and r5["error_code"] == "STATE_EPOCH_RESET" and rcalls["n"] == 1 and r5.get("epoch_changed") is True, f"pre-retry reset ran 2nd attempt: {r5} calls={rcalls['n']}"
-            return "缺 epoch 残缺基线保留实时换代检测 + 事件清空重现检测 + 4301 位整数零 ValueError 序列化 + 重试前非急停重置零二次执行"
-        run_test("H26", "残缺基线两段独立核验 + 4301 位整数安全序列化 + 重试前换代门禁回归", h26)
-
-        # H27: 4b8a Regressions — Deep nested events (>16 depth, no seq), transient Phase-0 incident disappearance (W04/A02),
-        #      intermittent omitted epoch (A04/R04), huge 4301-digit epoch (X01/X02), & circular event safety
-        def h27():
-            def make_deep_evt(depth: int, leaf_val: int) -> dict:
-                d = {"leaf": leaf_val}
-                for _ in range(depth):
-                    d = {"nested": d}
-                return {"reason": "SENSOR", "details": d}
-
-            # 1) Depth-17 & Depth-25 nested leaf change without top-level seq MUST be detected pre-exec (0 calls) AND post-exec (1 call)!
-            for d_lvl in (17, 25):
-                c_pre = {"n": 0}
-                base_d = {"epoch": 1, "estop": False, "incidents": [make_deep_evt(d_lvl, 1)]}
-                live_d = {"epoch": 1, "estop": False, "incidents": [make_deep_evt(d_lvl, 2)]}
-                r_pre = ExecutionGuardPipeline(max_retries=0).execute_guarded(
-                    {},
-                    lambda _c: (c_pre.update({"n": c_pre["n"] + 1}) or {"ok": True}),
-                    world_snapshot_fn=lambda: live_d,
-                    baseline_snapshot=base_d,
-                )
-                assert r_pre["ok"] is False and r_pre["error_code"] == "CRITICAL_INCIDENT_DETECTED" and c_pre["n"] == 0, f"depth {d_lvl} pre-exec missed: {r_pre}"
-
-                s_post = {"k": 0}
-                def snap_post(_d=d_lvl):
-                    s_post["k"] += 1
-                    return {"epoch": 1, "estop": False, "incidents": [make_deep_evt(_d, 1 if s_post["k"] <= 2 else 2)]}
-                r_post = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_post)
-                assert r_post["ok"] is False and r_post["error_code"] == "CRITICAL_INCIDENT_DETECTED", f"depth {d_lvl} post-exec missed: {r_post}"
-
-            # 2) W04 / A02: Transient incident observed on first sample (Phase 0) that disappears before Phase 2 MUST abort with 0 runner calls!
-            c_w04 = {"n": 0}
-            k_w04 = {"k": 0}
-            def snap_w04():
-                k_w04["k"] += 1
-                if k_w04["k"] == 1:
-                    return {"epoch": 1, "estop": False, "incidents": [{"seq": 9, "reason": "TRANSIENT_P0_FAULT"}]}
-                return {"epoch": 1, "estop": False, "incidents": []}
-            r_w04 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
-                {},
-                lambda _c: (c_w04.update({"n": c_w04["n"] + 1}) or {"ok": True}),
-                world_snapshot_fn=snap_w04,
-                baseline_snapshot={"epoch": 1, "estop": False, "incidents": []},
-            )
-            assert r_w04["ok"] is False and r_w04["error_code"] == "CRITICAL_INCIDENT_DETECTED" and c_w04["n"] == 0 and "TRANSIENT_P0_FAULT" in r_w04["error"], f"W04 transient missed: {r_w04}"
-
-            # 3) A04 & R04: Intermittent omitted `epoch` MUST NOT erase last known epoch!
-            c_a04 = {"n": 0}
-            k_a04 = {"k": 0}
-            def snap_a04():
-                k_a04["k"] += 1
-                return {"epoch": 2, "estop": False, "incidents": []} if k_a04["k"] == 1 else {"estop": False, "incidents": []}
-            r_a04 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
-                {},
-                lambda _c: (c_a04.update({"n": c_a04["n"] + 1}) or {"ok": True}),
-                world_snapshot_fn=snap_a04,
-                baseline_snapshot={"epoch": 1, "estop": False, "incidents": []},
-            )
-            assert r_a04["ok"] is False and r_a04["error_code"] == "STATE_EPOCH_RESET" and c_a04["n"] == 0 and r_a04.get("epoch_changed") is True, f"A04 omitted epoch missed: {r_a04}"
-
-            c_r04 = {"n": 0}
-            k_r04 = {"k": 0}
-            def snap_r04():
-                k_r04["k"] += 1
-                if k_r04["k"] <= 2:
-                    return {"epoch": 1, "estop": False, "incidents": []}
-                if k_r04["k"] == 3:
-                    return {"estop": False, "incidents": []}
-                return {"epoch": 2, "estop": False, "incidents": []}
-            pipe_r04 = ExecutionGuardPipeline(max_retries=1)
-            pipe_r04.add_post_verifier("fail_once", lambda c, pre, post: PostVerifyResult(ok=False, should_retry=True, code="RETRY", message="retry"))
-            r_r04 = pipe_r04.execute_guarded(
-                {},
-                lambda _c: (c_r04.update({"n": c_r04["n"] + 1}) or {"ok": True}),
-                world_snapshot_fn=snap_r04,
-            )
-            assert r_r04["ok"] is False and r_r04["error_code"] == "STATE_EPOCH_RESET" and c_r04["n"] == 1 and r_r04.get("epoch_changed") is True, f"R04 retry omitted epoch missed: {r_r04}"
-
-            # 4) X01 & X02: Huge 4301-digit `epoch = 10**4300` MUST return structured result with ZERO ValueError!
-            huge_ep = 10 ** 4300
-            r_x01 = ExecutionGuardPipeline(max_retries=0).execute_guarded(
-                {}, lambda _c: {"ok": True},
-                world_snapshot_fn=lambda: {"epoch": huge_ep, "estop": True, "incidents": []},
-                baseline_snapshot={"epoch": 1, "estop": False, "incidents": []},
-            )
-            assert r_x01["ok"] is False and r_x01["error_code"] == "ABORT_ESTOP_ACTIVE" and r_x01.get("epoch_changed") is True, f"X01 huge epoch failed: {r_x01}"
-
-            k_x02 = {"k": 0}
-            def snap_x02():
-                k_x02["k"] += 1
-                return {"epoch": 1, "estop": False, "incidents": []} if k_x02["k"] <= 2 else {"epoch": huge_ep, "estop": False, "incidents": []}
-            r_x02 = ExecutionGuardPipeline(max_retries=0).execute_guarded({}, lambda _c: {"ok": True}, world_snapshot_fn=snap_x02)
-            assert r_x02["ok"] is False and r_x02["error_code"] == "STATE_EPOCH_RESET" and r_x02.get("epoch_changed") is True, f"X02 huge epoch failed: {r_x02}"
-
-            # 5) Circular payload safety (no RecursionError / hang)
-            cyc: dict = {"reason": "CYC_EVT"}
+            pipe = ExecutionGuardPipeline(max_retries=0)
+            cyc: dict = {"a": 1}
             cyc["self"] = cyc
-            k_cyc = {"k": 0}
-            r_cyc = ExecutionGuardPipeline(max_retries=0).execute_guarded(
-                {}, lambda _c: {"ok": True},
-                world_snapshot_fn=lambda: (k_cyc.update({"k": k_cyc["k"] + 1}) or {"epoch": 1, "estop": False, "incidents": [] if k_cyc["k"] <= 2 else [cyc]}),
-            )
-            assert r_cyc["ok"] is False and r_cyc["error_code"] == "CRITICAL_INCIDENT_DETECTED", f"circular event failed: {r_cyc}"
-            return "17/25层深嵌套无截断比对 + Phase0 瞬态事件留痕(W04/A02) + 间歇缺 epoch 保活(A04/R04) + 10**4300 超长代次零 ValueError + 自循环载荷免疫"
-        run_test("H27", "深层事件无截断比对 + 首次瞬态事件留痕 + 间歇缺代次保活 + 4301位代次回归", h27)
+
+            bad_signals = [
+                ("nested_unstructured_dict", {"estop": False, "arm": {"x": 1}}),
+                ("missing_halted", {"epoch": 1}),
+                ("non_bool_halted_int", {"halted": 1, "epoch": 1}),
+                ("non_bool_halted_huge", {"halted": 10 ** 5000, "epoch": 1}),
+                ("huge_epoch_4301", {"halted": False, "epoch": 10 ** 4300}),
+                ("bool_epoch", {"halted": False, "epoch": True}),
+                ("float_epoch", {"halted": False, "epoch": 1.5}),
+                ("none_epoch", {"halted": False, "epoch": None}),
+                ("cyclic_incident_obj", {"halted": False, "epoch": 1, "incident_tokens": [cyc]}),
+                ("dict_incident_obj", {"halted": False, "epoch": 1, "incident_tokens": [{"reason": "X"}]}),
+                ("huge_int_token", {"halted": False, "epoch": 1, "incident_tokens": [10 ** 5000]}),
+                ("empty_str_token", {"halted": False, "epoch": 1, "incident_tokens": ["   "]}),
+                ("non_dict_signal", "raw_string"),
+            ]
+            for label, bad_sig in bad_signals:
+                res = pipe.execute_guarded({}, runner, signal_provider=lambda _s=bad_sig: _s)
+                assert (
+                    res["ok"] is False
+                    and res["blocked"] is True
+                    and res.get("runtime_estop_triggered") is True
+                    and res["error_code"] == "ADAPTER_CONTRACT_VIOLATION"
+                    and called["n"] == 0
+                ), f"contract violation {label} was not rejected Fail-Closed: {res}"
+
+            # Throwing signal_provider also fails closed with ADAPTER_CONTRACT_VIOLATION
+            res_exc = pipe.execute_guarded({}, runner, signal_provider=lambda: (_ for _ in ()).throw(RuntimeError("sensor dead")))
+            assert res_exc["ok"] is False and res_exc["error_code"] == "ADAPTER_CONTRACT_VIOLATION" and called["n"] == 0, f"throwing provider leaked: {res_exc}"
+
+            # Bad baseline_signal fails closed with 0 runner calls
+            res_base = pipe.execute_guarded({}, runner, signal_provider=lambda: RuntimeSignal(), baseline_signal={"halted": False, "epoch": 10 ** 4300})
+            assert res_base["ok"] is False and res_base["error_code"] == "ADAPTER_CONTRACT_VIOLATION" and called["n"] == 0, f"bad baseline leaked: {res_base}"
+            return f"全部 {len(bad_signals) + 2} 类违约信号（嵌套脏字典/自循环/10**4300代次/10**5000令牌/非布尔halted/provider异常）统一零执行拒收 ADAPTER_CONTRACT_VIOLATION"
+        run_test("H23", "RuntimeSignal 严契约入口门禁（违约脏对象/循环引用/超大整数统一零执行拒收）", h23)
 
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
