@@ -173,7 +173,14 @@ class DecisionGate:
                 reason="规划器试图隐式兜底选择默认目标或动作，已被运行时门禁硬拦截（零动作）。",
             ))
 
-        raw_dec = decision_payload.get("decision", "EXECUTE")
+        if "decision" not in decision_payload:
+            return _emit(DecisionVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code="INVALID_DECISION_PAYLOAD",
+                reason="规划决策载荷缺少必填字段 decision（严禁静默按 EXECUTE 放行）。",
+            ))
+        raw_dec = decision_payload.get("decision")
         if not isinstance(raw_dec, str) or not raw_dec.strip():
             return _emit(DecisionVerdict(
                 allowed=False,
@@ -225,7 +232,92 @@ class DecisionGate:
                 reason=reason_txt or "规划器判定需要澄清或拒绝执行，已零动作拦截。",
             ))
 
+        def _validate_entity_fields(payload: Dict[str, Any]) -> Optional[DecisionVerdict]:
+            requires_target = payload.get("requires_target", False)
+            if not isinstance(requires_target, bool):
+                return DecisionVerdict(
+                    allowed=False,
+                    action=IntentAction.CLARIFY_REQUIRED.value,
+                    code="ADAPTER_CONTRACT_VIOLATION",
+                    reason="ADAPTER_CONTRACT_VIOLATION: requires_target 必须为严格布尔值",
+                )
+
+            raw_target = payload.get("target_id")
+            target_norm: Optional[str] = None
+            if raw_target is not None:
+                if not _is_strict_nonempty_str(raw_target, MAX_ID_LEN):
+                    return DecisionVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="ADAPTER_CONTRACT_VIOLATION",
+                        reason=f"ADAPTER_CONTRACT_VIOLATION: target_id 必须为非空短字符串 (type={type(raw_target).__name__})",
+                    )
+                target_norm = raw_target.strip().lower()
+
+            raw_dest = payload.get("destination_entity_id")
+            dest_norm: Optional[str] = None
+            if raw_dest is not None:
+                if not _is_strict_nonempty_str(raw_dest, MAX_ID_LEN):
+                    return DecisionVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="ADAPTER_CONTRACT_VIOLATION",
+                        reason=f"ADAPTER_CONTRACT_VIOLATION: destination_entity_id 必须为非空短字符串 (type={type(raw_dest).__name__})",
+                    )
+                dest_norm = raw_dest.strip().lower()
+
+            if target_norm is not None and dest_norm is not None and dest_norm == target_norm:
+                return DecisionVerdict(
+                    allowed=False,
+                    action=IntentAction.CLARIFY_REQUIRED.value,
+                    code=self._self_target_error_code,
+                    reason=f"目标实体与目的地指向同一实体 '{raw_target.strip()}'，拒绝自指冲突操作。",
+                )
+
+            if requires_target:
+                if target_norm is None:
+                    return DecisionVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="TARGET_ENTITY_MISSING",
+                        reason="该动作需要明确目标实体 target_id，拒绝自动兜底猜测。",
+                    )
+                if id_set is None:
+                    return DecisionVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="ENTITY_WHITELIST_REQUIRED",
+                        reason="requires_target=True 时必须提供合法实体白名单 valid_entity_ids，拒绝跳过成员校验。",
+                    )
+                if target_norm not in id_set:
+                    return DecisionVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="TARGET_ENTITY_NOT_FOUND",
+                        reason=f"目标实体 ID '{raw_target.strip()}' 不在当前合法实体白名单中，拒绝执行。",
+                    )
+
+            if dest_norm is not None:
+                if id_set is None:
+                    return DecisionVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="ENTITY_WHITELIST_REQUIRED",
+                        reason="提供 destination_entity_id 时必须提供合法实体白名单 valid_entity_ids，拒绝跳过成员校验。",
+                    )
+                if dest_norm not in id_set:
+                    return DecisionVerdict(
+                        allowed=False,
+                        action=IntentAction.CLARIFY_REQUIRED.value,
+                        code="DESTINATION_ENTITY_NOT_FOUND",
+                        reason=f"目标容器/目的地 ID '{raw_dest.strip()}' 不在当前合法实体白名单中，拒绝执行。",
+                    )
+            return None
+
         if dec == "COMPOSE":
+            top_ent_err = _validate_entity_fields(decision_payload)
+            if top_ent_err is not None:
+                return _emit(top_ent_err)
             steps = decision_payload.get("steps")
             if not isinstance(steps, list) or not steps or len(steps) > MAX_COMPOSE_STEPS:
                 return _emit(DecisionVerdict(
@@ -268,67 +360,9 @@ class DecisionGate:
                 reason="可执行决策缺少合法的非空字符串 skill_id，拒绝盲目执行。",
             ))
 
-        requires_target = decision_payload.get("requires_target", False)
-        if not isinstance(requires_target, bool):
-            return _emit(DecisionVerdict(
-                allowed=False,
-                action=IntentAction.CLARIFY_REQUIRED.value,
-                code="ADAPTER_CONTRACT_VIOLATION",
-                reason="ADAPTER_CONTRACT_VIOLATION: requires_target 必须为严格布尔值",
-            ))
-
-        raw_target = decision_payload.get("target_id")
-        target_norm: Optional[str] = None
-        if raw_target is not None:
-            if not _is_strict_nonempty_str(raw_target, MAX_ID_LEN):
-                return _emit(DecisionVerdict(
-                    allowed=False,
-                    action=IntentAction.CLARIFY_REQUIRED.value,
-                    code="ADAPTER_CONTRACT_VIOLATION",
-                    reason=f"ADAPTER_CONTRACT_VIOLATION: target_id 必须为非空短字符串 (type={type(raw_target).__name__})",
-                ))
-            target_norm = raw_target.strip().lower()
-
-        if requires_target:
-            if target_norm is None:
-                return _emit(DecisionVerdict(
-                    allowed=False,
-                    action=IntentAction.CLARIFY_REQUIRED.value,
-                    code="TARGET_ENTITY_MISSING",
-                    reason="该动作需要明确目标实体 target_id，拒绝自动兜底猜测。",
-                ))
-            if id_set is not None and target_norm not in id_set:
-                return _emit(DecisionVerdict(
-                    allowed=False,
-                    action=IntentAction.CLARIFY_REQUIRED.value,
-                    code="TARGET_ENTITY_NOT_FOUND",
-                    reason=f"目标实体 ID '{raw_target.strip()}' 不在当前合法实体白名单中，拒绝执行。",
-                ))
-
-        raw_dest = decision_payload.get("destination_entity_id")
-        if raw_dest is not None:
-            if not _is_strict_nonempty_str(raw_dest, MAX_ID_LEN):
-                return _emit(DecisionVerdict(
-                    allowed=False,
-                    action=IntentAction.CLARIFY_REQUIRED.value,
-                    code="ADAPTER_CONTRACT_VIOLATION",
-                    reason=f"ADAPTER_CONTRACT_VIOLATION: destination_entity_id 必须为非空短字符串 (type={type(raw_dest).__name__})",
-                ))
-            dest_norm = raw_dest.strip().lower()
-            if id_set is not None and dest_norm not in id_set:
-                return _emit(DecisionVerdict(
-                    allowed=False,
-                    action=IntentAction.CLARIFY_REQUIRED.value,
-                    code="DESTINATION_ENTITY_NOT_FOUND",
-                    reason=f"目标容器/目的地 ID '{raw_dest.strip()}' 不在当前合法实体白名单中，拒绝执行。",
-                ))
-            if target_norm is not None and dest_norm == target_norm:
-                return _emit(DecisionVerdict(
-                    allowed=False,
-                    action=IntentAction.CLARIFY_REQUIRED.value,
-                    code=self._self_target_error_code,
-                    reason=f"目标实体与目的地指向同一实体 '{raw_target.strip()}'，拒绝自指冲突操作。",
-                ))
+        ent_err = _validate_entity_fields(decision_payload)
+        if ent_err is not None:
+            return _emit(ent_err)
 
         return _emit(DecisionVerdict(
             allowed=True,

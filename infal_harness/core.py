@@ -116,18 +116,23 @@ class InfalKernelBridge:
         here = Path(__file__).resolve().parent
         repo_root = here.parent
         sibling_public = repo_root.parent / "infal-public"
-        candidates = [
-            repo_root / "release-staging" / "v0.60.1" / "infal-v0.60.1-windows-x86_64.exe",
-            repo_root / "release-staging" / "v0.60.1" / "infal-v0.60.1-linux-x86_64",
-            sibling_public / "release-staging" / "v0.60.1" / "infal-v0.60.1-windows-x86_64.exe",
-            sibling_public / "release-staging" / "v0.60.1" / "infal-v0.60.1-linux-x86_64",
-            repo_root / "release-staging" / "v0.60.0" / "infal-v0.60.0-windows-x86_64.exe",
-            repo_root / "release-staging" / "v0.60.0" / "infal-v0.60.0-linux-x86_64",
-            sibling_public / "release-staging" / "v0.60.0" / "infal-v0.60.0-windows-x86_64.exe",
-            sibling_public / "release-staging" / "v0.60.0" / "infal-v0.60.0-linux-x86_64",
-            repo_root / "target" / "release" / "infal.exe",
-            repo_root / "target" / "release" / "infal",
-        ]
+        is_win = (os.name == "nt")
+        if is_win:
+            candidates = [
+                repo_root / "release-staging" / "v0.60.1" / "infal-v0.60.1-windows-x86_64.exe",
+                sibling_public / "release-staging" / "v0.60.1" / "infal-v0.60.1-windows-x86_64.exe",
+                repo_root / "release-staging" / "v0.60.0" / "infal-v0.60.0-windows-x86_64.exe",
+                sibling_public / "release-staging" / "v0.60.0" / "infal-v0.60.0-windows-x86_64.exe",
+                repo_root / "target" / "release" / "infal.exe",
+            ]
+        else:
+            candidates = [
+                repo_root / "release-staging" / "v0.60.1" / "infal-v0.60.1-linux-x86_64",
+                sibling_public / "release-staging" / "v0.60.1" / "infal-v0.60.1-linux-x86_64",
+                repo_root / "release-staging" / "v0.60.0" / "infal-v0.60.0-linux-x86_64",
+                sibling_public / "release-staging" / "v0.60.0" / "infal-v0.60.0-linux-x86_64",
+                repo_root / "target" / "release" / "infal",
+            ]
         for c in candidates:
             if c.is_file():
                 return str(c.resolve())

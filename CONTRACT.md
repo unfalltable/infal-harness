@@ -34,10 +34,11 @@ Adapters supplying live world/device state to `ExecutionGuardPipeline` or `PlanC
 
 ### 2.2 `DecisionGate` Contract (`decision_gate.py`)
 Planners (Cloud/Local LLMs or upper-layer orchestrators) MUST pass structured decision payloads (`dict`):
-- `decision`: `"EXECUTE" | "REUSE" | "SYNTHESIZE" | "COMPOSE" | "CLARIFY" | "HOLD_NO_OP" | "REFUSE" | "ESTOP"`.
+- `decision` (required, no implicit default): `"EXECUTE" | "REUSE" | "SYNTHESIZE" | "COMPOSE" | "CLARIFY" | "HOLD_NO_OP" | "REFUSE" | "ESTOP"`. Omitting `decision` is rejected with `INVALID_DECISION_PAYLOAD`.
 - `implicit_fallback: true` is unconditionally rejected (`IMPLICIT_FALLBACK_FORBIDDEN`).
-- When `requires_target: true`, `target_id` MUST be a strict non-empty `str` present in `valid_entity_ids` (every element of `valid_entity_ids` MUST also be a strict non-empty `str`; otherwise `ADAPTER_CONTRACT_VIOLATION`).
-- When `destination_entity_id` is provided, it MUST be a valid known entity ID distinct from `target_id` (`SELF_TARGET_CONFLICT`).
+- When `requires_target: true`, both `target_id` (strict non-empty `str`) AND `valid_entity_ids` MUST be supplied (`ENTITY_WHITELIST_REQUIRED` if omitted; `ADAPTER_CONTRACT_VIOLATION` if any whitelist item is non-string; `TARGET_ENTITY_NOT_FOUND` if absent).
+- When `destination_entity_id` is provided, `valid_entity_ids` MUST be supplied, the destination MUST exist in `valid_entity_ids`, and it MUST be distinct from `target_id` (`SELF_TARGET_CONFLICT`).
+- Top-level `COMPOSE` payloads are validated for both outer entity fields (`requires_target`, `target_id`, `destination_entity_id`) and every inner step atomically before Step 1 runs.
 
 ## 3. Explicit Non-Goals (Upper-Layer Application & Adapter Responsibilities)
 

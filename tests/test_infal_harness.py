@@ -890,10 +890,25 @@ def main() -> int:
                 ({"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "ITEM_A", "destination_entity_id": "item_a"}, "SELF_TARGET_CONFLICT"),
                 ({"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "item_a", "destination_entity_id": "unknown_dst"}, "DESTINATION_ENTITY_NOT_FOUND"),
                 ("not_a_dict", "INVALID_DECISION_PAYLOAD"),
+                ({"skill_id": "s1"}, "INVALID_DECISION_PAYLOAD"),
+                ({"decision": "COMPOSE", "steps": [{"skill_id": "s1"}]}, "INVALID_DECISION_PAYLOAD"),
                 ({"decision": "COMPOSE", "steps": [{"decision": "REUSE", "skill_id": "s1"}, "bad"]}, "INVALID_DECISION_PAYLOAD"),
+                ({"decision": "COMPOSE", "requires_target": True, "target_id": "ghost", "steps": [{"decision": "REUSE", "skill_id": "s1"}]}, "TARGET_ENTITY_NOT_FOUND"),
+                ({"decision": "COMPOSE", "destination_entity_id": "ghost", "steps": [{"decision": "REUSE", "skill_id": "s1"}]}, "DESTINATION_ENTITY_NOT_FOUND"),
+                ({"decision": "COMPOSE", "requires_target": True, "target_id": "item_a", "destination_entity_id": "item_a", "steps": [{"decision": "REUSE", "skill_id": "s1"}]}, "SELF_TARGET_CONFLICT"),
             ]:
                 r = pipe.execute_guarded({}, runner, decision_payload=payload, valid_entity_ids=valid_ids)
                 assert r["ok"] is False and r["blocked"] is True and r["error_code"] == exp_code and ran["n"] == 0, f"failed {payload} -> {r}"
+
+            # 1b) Omitting valid_entity_ids when requires_target=True or destination_entity_id is set MUST fail closed (0 calls)!
+            for no_wl_payload, exp_code in [
+                ({"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "item_a"}, "ENTITY_WHITELIST_REQUIRED"),
+                ({"decision": "REUSE", "skill_id": "s1", "destination_entity_id": "item_b"}, "ENTITY_WHITELIST_REQUIRED"),
+                ({"decision": "COMPOSE", "steps": [{"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "item_a"}]}, "ENTITY_WHITELIST_REQUIRED"),
+                ({"decision": "COMPOSE", "requires_target": True, "target_id": "item_a", "destination_entity_id": "item_a", "steps": [{"decision": "REUSE", "skill_id": "s1"}]}, "SELF_TARGET_CONFLICT"),
+            ]:
+                r_nw = pipe.execute_guarded({}, runner, decision_payload=no_wl_payload)
+                assert r_nw["ok"] is False and r_nw["blocked"] is True and r_nw["error_code"] == exp_code and ran["n"] == 0, f"no-whitelist leaked {no_wl_payload} -> {r_nw}"
 
             # 2) Non-string entity ID (`10**5000`) -> Fail-Closed ADAPTER_CONTRACT_VIOLATION (NO ValueError!)
             r_bad_id = pipe.execute_guarded(
