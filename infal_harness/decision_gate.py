@@ -148,7 +148,13 @@ class DecisionGate:
         def _emit(v: DecisionVerdict) -> DecisionVerdict:
             return self._record(v) if record_stats else v
 
-        id_set, id_err = validate_entity_ids(valid_entity_ids)
+        # Materialize one-shot iterables once so recursive COMPOSE step checks don't see an exhausted iterator
+        eff_valid_ids = (
+            list(valid_entity_ids)
+            if (valid_entity_ids is not None and not isinstance(valid_entity_ids, (list, tuple, set, frozenset, str, bytes, dict)))
+            else valid_entity_ids
+        )
+        id_set, id_err = validate_entity_ids(eff_valid_ids)
         if id_err is not None:
             return _emit(DecisionVerdict(
                 allowed=False,
@@ -334,7 +340,7 @@ class DecisionGate:
                         code="INVALID_DECISION_PAYLOAD",
                         reason=f"多步计划第 {idx} 步载荷必须为字典对象，整单拒绝（零动作）。",
                     ))
-                sub = self.validate_decision(st, valid_entity_ids, record_stats=False)
+                sub = self.validate_decision(st, eff_valid_ids, record_stats=False)
                 if not sub.allowed:
                     return _emit(DecisionVerdict(
                         allowed=False,

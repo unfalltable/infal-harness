@@ -1062,6 +1062,94 @@ def main() -> int:
             return f"全部 {len(bad_signals) + 2} 类违约信号（嵌套脏字典/自循环/10**4300代次/10**5000令牌/非布尔halted/provider异常）统一零执行拒收 ADAPTER_CONTRACT_VIOLATION"
         run_test("H23", "RuntimeSignal 严契约入口门禁（违约脏对象/循环引用/超大整数统一零执行拒收）", h23)
 
+        # H24: 1882 Regressions — Final cancel check before PlanComposer executor, invalid empty/non-str PlanStep.decision,
+        #      one-shot valid_entity_ids generator in COMPOSE, and cross-epoch identical incident count preservation
+        def h24():
+            from infal_harness import ExecutionCancelToken, PlanComposer
+            gate = DecisionGate()
+            comp = PlanComposer(decision_gate=gate)
+
+            # 1) Cancellation triggered during signal_provider / world_state_provider / arg_resolver MUST block last step (0 calls to cancelled step)!
+            for n_steps in (1, 2):
+                for cancel_stage in ("signal", "world", "args"):
+                    tok = ExecutionCancelToken()
+                    gen = tok.generation()
+                    calls = []
+                    step_idx = {"sig": 0, "w": 0, "a": 0}
+                    def _sig(_cs=cancel_stage, _ns=n_steps, _t=tok, _si=step_idx):
+                        _si["sig"] += 1
+                        if _cs == "signal" and _si["sig"] == _ns:
+                            _t.cancel("CANCEL_IN_SIGNAL")
+                        return RuntimeSignal(halted=False, epoch=1)
+                    def _world(_cs=cancel_stage, _ns=n_steps, _t=tok, _si=step_idx):
+                        _si["w"] += 1
+                        if _cs == "world" and _si["w"] == _ns:
+                            _t.cancel("CANCEL_IN_WORLD")
+                        return {"v": 1}
+                    def _args(st, w, _cs=cancel_stage, _ns=n_steps, _t=tok, _si=step_idx):
+                        _si["a"] += 1
+                        if _cs == "args" and _si["a"] == _ns:
+                            _t.cancel("CANCEL_IN_ARGS")
+                        return ["1"]
+                    steps = [PlanStep(skill_id=f"s{i+1}", decision="REUSE") for i in range(n_steps)]
+                    res = comp.execute_plan(
+                        "cancel-timing",
+                        steps,
+                        lambda st, i, tot, _c=calls: (_c.append(st.skill_id) or {"ok": True}),
+                        signal_provider=_sig,
+                        world_state_provider=_world,
+                        arg_resolver=_args,
+                        cancel_token=tok,
+                        expected_generation=gen,
+                    )
+                    assert (
+                        res["ok"] is False
+                        and res["blocked"] is True
+                        and res["runtime_estop_triggered"] is True
+                        and len(calls) == n_steps - 1
+                    ), f"cancel in {cancel_stage} ({n_steps} steps) still executed final step: calls={calls}, res={res}"
+
+            # 2) Explicit empty string or non-string PlanStep.decision MUST be rejected with 0 calls!
+            for bad_dec in ("", "   ", None, False, 0):
+                bad_calls = []
+                r_bd = comp.execute_plan(
+                    "bad-dec",
+                    [PlanStep(skill_id="s1", decision=bad_dec)],  # type: ignore[arg-type]
+                    lambda st, i, tot, _c=bad_calls: (_c.append(st.skill_id) or {"ok": True}),
+                )
+                assert r_bd["ok"] is False and r_bd["blocked"] is True and bad_calls == [], f"bad decision {bad_dec!r} ran: {r_bd}"
+
+            # 3) One-shot generator for valid_entity_ids works cleanly for COMPOSE outer + inner steps!
+            gen_v = gate.validate_decision(
+                {
+                    "decision": "COMPOSE",
+                    "requires_target": True,
+                    "target_id": "item_a",
+                    "steps": [{"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "item_b"}],
+                },
+                (x for x in ("item_a", "item_b")),
+            )
+            assert gen_v.allowed is True, f"one-shot generator failed: {gen_v}"
+
+            # 4) Cross-epoch identical token counts preserved across Phase 0 -> Phase 2 epoch transitions!
+            for seq_tag, base_s, p0_s, live_s, exp_len in [
+                ("ep_1_2_3", RuntimeSignal(False, 1, ()), RuntimeSignal(False, 2, ("A",)), RuntimeSignal(False, 3, ("A",)), 2),
+                ("ep_2plus1", RuntimeSignal(False, 1, ()), RuntimeSignal(False, 2, ("A", "A")), RuntimeSignal(False, 3, ("A",)), 3),
+                ("same_then_reset", RuntimeSignal(False, 1, ()), RuntimeSignal(False, 1, ("A",)), RuntimeSignal(False, 2, ("A",)), 2),
+                ("same_persistent", RuntimeSignal(False, 1, ()), RuntimeSignal(False, 1, ("A",)), RuntimeSignal(False, 1, ("A",)), 1),
+            ]:
+                k = {"n": 0}
+                def _sp(_k=k, _p0=p0_s, _lv=live_s):
+                    _k["n"] += 1
+                    return _p0 if _k["n"] == 1 else _lv
+                r_ep = ExecutionGuardPipeline(max_retries=0).execute_guarded(
+                    {}, lambda _c: {"ok": True}, signal_provider=_sp, baseline_signal=base_s
+                )
+                assert r_ep["ok"] is False and len(r_ep.get("new_incidents") or []) == exp_len, f"{seq_tag} expected {exp_len}, got {r_ep.get('new_incidents')}"
+
+            return "6类末步取消时序(signal/world/args×1/2步)零执行 + 空串/非串decision硬拒 + 一次性迭代器名单兼容 + 跨代同名事故计数精确保留"
+        run_test("H24", "PlanComposer 执行前最终取消检查 + 空串动作拒收 + 一次性迭代器与跨代事故计数回归", h24)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:

@@ -562,13 +562,17 @@ class ExecutionGuardPipeline:
             pre_from_ep = base_sig.epoch if (p0_ep_changed or live_ep_vs_base) else p0_sig.epoch
             pre_to_ep = live_sig.epoch if (live_ep_vs_base or live_ep_vs_p0) else p0_sig.epoch
 
-            if live_ep_vs_base or live_ep_vs_p0:
-                live_new = list(live_sig.incident_tokens)
+            if live_ep_vs_p0:
+                # Epoch changed between Phase 0 and Phase 2: tokens in the new epoch are distinct
+                # occurrences from prior-epoch tokens even when carrying identical token strings.
+                pre_new_tokens = list(p0_new_tokens) + list(live_sig.incident_tokens)
+            elif live_ep_vs_base:
+                pre_new_tokens = _merge_multiset_tokens(p0_new_tokens, list(live_sig.incident_tokens))
             else:
                 from_base = _diff_incident_tokens(base_sig.incident_tokens, live_sig.incident_tokens)
                 from_p0 = _diff_incident_tokens(p0_sig.incident_tokens, live_sig.incident_tokens)
                 live_new = _merge_multiset_tokens(from_base, from_p0)
-            pre_new_tokens = _merge_multiset_tokens(p0_new_tokens, live_new)
+                pre_new_tokens = _merge_multiset_tokens(p0_new_tokens, live_new)
 
             if (cancel_token is not None and cancel_token.is_cancelled(expected_generation)) or live_sig.halted:
                 extra_p: List[str] = []

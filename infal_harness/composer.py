@@ -80,11 +80,44 @@ class PlanComposer:
                 "elapsed_ms": 0.0,
             }
 
+        # Materialize one-shot iterables once so outer & per-step validations see identical IDs
+        eff_entity_ids = (
+            list(valid_entity_ids)
+            if (valid_entity_ids is not None and not isinstance(valid_entity_ids, (list, tuple, set, frozenset, str, bytes, dict)))
+            else valid_entity_ids
+        )
         hold_step_indices: set[int] = set()
         # Atomic pre-validation across ALL steps via DecisionGate BEFORE Step 1 runs!
         gate = self.decision_gate
         for s_idx, st in enumerate(steps, start=1):
-            dec_up = str(st.decision or "EXECUTE").strip().upper()
+            raw_dec = st.decision
+            if not isinstance(raw_dec, str) or not raw_dec.strip():
+                if gate is not None:
+                    sv = gate.validate_decision({"decision": raw_dec, "skill_id": st.skill_id}, eff_entity_ids, record_stats=False)
+                    return {
+                        "ok": False,
+                        "blocked": True,
+                        "runtime_estop_triggered": False,
+                        "composed_plan": True,
+                        "step_count": total,
+                        "steps": [],
+                        "error_code": sv.code,
+                        "error": f"多步计划第 {s_idx} 步决策字段非法：{sv.reason}（整单拒绝，零动作）。",
+                        "decision": sv.to_dict(),
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                    }
+                return {
+                    "ok": False,
+                    "blocked": True,
+                    "runtime_estop_triggered": False,
+                    "composed_plan": True,
+                    "step_count": total,
+                    "steps": [],
+                    "error_code": "INVALID_DECISION_PAYLOAD",
+                    "error": f"多步计划第 {s_idx} 步 decision 必须为非空字符串（整单拒绝，零动作）。",
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                }
+            dec_up = raw_dec.strip().upper()
             if dec_up == "HOLD_NO_OP":
                 hold_step_indices.add(s_idx)
                 continue
@@ -98,7 +131,7 @@ class PlanComposer:
             if st.destination_entity_id is not None:
                 step_payload["destination_entity_id"] = st.destination_entity_id
             if gate is not None:
-                sv = gate.validate_decision(step_payload, valid_entity_ids, record_stats=False)
+                sv = gate.validate_decision(step_payload, eff_entity_ids, record_stats=False)
                 if not sv.allowed:
                     return {
                         "ok": False,
@@ -204,6 +237,16 @@ class PlanComposer:
                     target_id=step.target_id,
                     destination_entity_id=step.destination_entity_id,
                 )
+
+            # Final cancel re-check IMMEDIATELY before invoking step_executor (catches cancellation
+            # raised during signal_provider(), world_state_provider(), or arg_resolver()!).
+            if cancel_token is not None and cancel_token.is_cancelled(expected_generation):
+                all_ok = False
+                any_blocked = True
+                any_estop = True
+                abort_code = "ABORT_ESTOP_ACTIVE"
+                abort_error = f"多步计划第 {idx} 步调用执行器前被抢占取消。"
+                break
 
             st_t0 = time.monotonic()
             res = step_executor(step, idx, total)
