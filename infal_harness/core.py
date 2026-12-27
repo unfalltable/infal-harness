@@ -117,6 +117,10 @@ class InfalKernelBridge:
         repo_root = here.parent
         sibling_public = repo_root.parent / "infal-public"
         candidates = [
+            repo_root / "release-staging" / "v0.60.1" / "infal-v0.60.1-windows-x86_64.exe",
+            repo_root / "release-staging" / "v0.60.1" / "infal-v0.60.1-linux-x86_64",
+            sibling_public / "release-staging" / "v0.60.1" / "infal-v0.60.1-windows-x86_64.exe",
+            sibling_public / "release-staging" / "v0.60.1" / "infal-v0.60.1-linux-x86_64",
             repo_root / "release-staging" / "v0.60.0" / "infal-v0.60.0-windows-x86_64.exe",
             repo_root / "release-staging" / "v0.60.0" / "infal-v0.60.0-linux-x86_64",
             sibling_public / "release-staging" / "v0.60.0" / "infal-v0.60.0-windows-x86_64.exe",
