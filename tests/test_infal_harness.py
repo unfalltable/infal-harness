@@ -1150,6 +1150,91 @@ def main() -> int:
             return "6类末步取消时序(signal/world/args×1/2步)零执行 + 空串/非串decision硬拒 + 一次性迭代器名单兼容 + 跨代同名事故计数精确保留"
         run_test("H24", "PlanComposer 执行前最终取消检查 + 空串动作拒收 + 一次性迭代器与跨代事故计数回归", h24)
 
+        # H25: Front-Door Signed-Skill Execution (`execute_signed_skill` / `run_verified_skill`)
+        def h25():
+            from infal_harness import InfalKernelBridge
+            from infal_harness.core import sha256_file
+            sk_dir = tmp_root / "h25_signed"
+            sk_dir.mkdir(parents=True, exist_ok=True)
+            kernel = InfalKernelBridge(work_dir=sk_dir)
+            priv, pub = kernel.ensure_keypair(sk_dir, prefix="h25_k")
+            src = sk_dir / "echo_signed.infal"
+            ibc = sk_dir / "echo_signed.ibc.json"
+            src.write_text(
+                '程序：正门验签技能\n'
+                '底线：禁止整数溢出\n'
+                '设 参数们 为 proc.args()\n'
+                '打印 转JSON({"ok": 真, "n": 长度(参数们)})\n',
+                encoding="utf-8",
+            )
+            sres = kernel.sign_and_verify(src, ibc, priv, pub)
+            assert sres["ok"], f"sign_and_verify failed: {sres}"
+            good_src_sha = sha256_file(src)
+            good_ibc_sha = sha256_file(ibc)
+
+            # 1) Valid signed skill executes through front door with args
+            pipe = ExecutionGuardPipeline(max_retries=0)
+            r_ok = pipe.execute_signed_skill(
+                kernel=kernel,
+                src_path=src,
+                ibc_path=ibc,
+                pub_key=pub,
+                args=["alpha", "beta"],
+                signal_provider=lambda: RuntimeSignal(halted=False, epoch=1),
+                expected_src_sha256=good_src_sha,
+                expected_ibc_sha256=good_ibc_sha,
+            )
+            assert r_ok["ok"] is True and '"n":2' in str((r_ok.get("execution") or {}).get("stdout", "")), f"valid signed skill failed: {r_ok}"
+
+            # 2) Halted signal -> ABORT_ESTOP_ACTIVE with 0 execution
+            r_halt = pipe.execute_signed_skill(
+                kernel=kernel,
+                src_path=src,
+                ibc_path=ibc,
+                pub_key=pub,
+                args=["alpha"],
+                signal_provider=lambda: RuntimeSignal(halted=True, epoch=1),
+            )
+            assert r_halt["ok"] is False and r_halt["blocked"] is True and r_halt["error_code"] == "ABORT_ESTOP_ACTIVE" and r_halt["execution"] is None, (
+                f"halted signal did not block signed skill: {r_halt}"
+            )
+
+            # 3) Mismatched expected source SHA -> VAULT_TAMPER_DETECTED with 0 execution
+            r_sha = pipe.execute_signed_skill(
+                kernel=kernel,
+                src_path=src,
+                ibc_path=ibc,
+                pub_key=pub,
+                expected_src_sha256="0" * 64,
+            )
+            assert r_sha["ok"] is False and r_sha["blocked"] is True and r_sha["error_code"] == "VAULT_TAMPER_DETECTED", f"bad src sha not blocked: {r_sha}"
+
+            # 4) Tampered .ibc.json -> SIGNED_SKILL_VERIFY_FAILED with 0 execution
+            tampered_ibc = sk_dir / "tampered.ibc.json"
+            tampered_ibc.write_text(ibc.read_text(encoding="utf-8").replace("正门验签技能", "篡改技能"), encoding="utf-8")
+            r_tamp = pipe.execute_signed_skill(
+                kernel=kernel,
+                src_path=src,
+                ibc_path=tampered_ibc,
+                pub_key=pub,
+            )
+            assert r_tamp["ok"] is False and r_tamp["blocked"] is True and r_tamp["error_code"] == "SIGNED_SKILL_VERIFY_FAILED", (
+                f"tampered ibc not blocked: {r_tamp}"
+            )
+
+            # 5) Missing .ibc.json -> SIGNED_SKILL_MISSING with 0 execution
+            r_miss = pipe.execute_signed_skill(
+                kernel=kernel,
+                src_path=src,
+                ibc_path=sk_dir / "missing.ibc.json",
+                pub_key=pub,
+            )
+            assert r_miss["ok"] is False and r_miss["blocked"] is True and r_miss["error_code"] == "SIGNED_SKILL_MISSING", (
+                f"missing ibc not blocked: {r_miss}"
+            )
+            return "execute_signed_skill 合法签名正门执行 + 急停拦截 + SHA篡改/IBC篡改/缺包全部零执行硬阻断"
+        run_test("H25", "execute_signed_skill 签名技能正门强制 Ed25519+TCB 验签与防篡改回归", h25)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:

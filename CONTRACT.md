@@ -40,6 +40,10 @@ Planners (Cloud/Local LLMs or upper-layer orchestrators) MUST pass structured de
 - When `destination_entity_id` is provided, `valid_entity_ids` MUST be supplied, the destination MUST exist in `valid_entity_ids`, and it MUST be distinct from `target_id` (`SELF_TARGET_CONFLICT`).
 - Top-level `COMPOSE` payloads are validated for both outer entity fields (`requires_target`, `target_id`, `destination_entity_id`) and every inner step atomically before Step 1 runs.
 
+### 2.3 Front-Door Signed-Skill Execution Contract (`core.py`, `guards.py`)
+- All external state-mutating / actuator operations MUST execute through `ExecutionGuardPipeline.execute_signed_skill(...)` (or `InfalKernelBridge.run_verified_skill(...)`), which enforces Ed25519 + 12/12 MIT TCB verification and pre-launch SHA-256 TOCTOU re-checking before spawning `infal run`.
+- `pre_interlock` callbacks registered on `ExecutionGuardPipeline` MUST be strictly **read-only** checks; issuing raw host-language HTTP/serial actuator writes inside `pre_interlock`, `before_retry`, or host glue code violates the single-front-door constitution boundary.
+
 ## 3. Explicit Non-Goals (Upper-Layer Application & Adapter Responsibilities)
 
 `infal-harness` intentionally excludes and delegates to the caller / domain adapter:

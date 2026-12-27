@@ -26,7 +26,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from .decision_gate import DecisionGate, DecisionVerdict, IntentAction
 
@@ -953,3 +953,99 @@ class ExecutionGuardPipeline:
                 "governance_verdict": retry_verdict,
                 "execution": last_exec,
             }
+
+    def execute_signed_skill(
+        self,
+        *,
+        kernel: Any,
+        src_path: Any,
+        ibc_path: Any,
+        pub_key: Any,
+        args: Sequence[str] = (),
+        context: Optional[Dict[str, Any]] = None,
+        signal_provider: Optional[Callable[[], Any]] = None,
+        cancel_token: Optional[ExecutionCancelToken] = None,
+        expected_generation: Optional[int] = None,
+        baseline_signal: Optional[Any] = None,
+        decision_payload: Optional[Dict[str, Any]] = None,
+        valid_entity_ids: Optional[Iterable[str]] = None,
+        expected_src_sha256: str = "",
+        expected_ibc_sha256: str = "",
+        before_exec_hook: Optional[Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
+        result_classifier: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+        cwd: Optional[Any] = None,
+        timeout: float = 25.0,
+    ) -> Dict[str, Any]:
+        """
+        Front-door verifiable execution entrypoint:
+          1. Fail-closed Ed25519 + 12/12 MIT TCB + SHA-256 verification BEFORE touching any runner;
+          2. Full Phase 0/1/2/3 `ExecutionGuardPipeline` checks (read-only pre-interlocks, baseline
+             signal continuity, halt/cancel preemption, post-verify, governance-bounded retry);
+          3. Re-verifies artifact SHA-256 immediately before launching `infal run` (closing TOCTOU).
+        """
+        if kernel is None or not hasattr(kernel, "verify_signed_artifacts") or not hasattr(kernel, "_spawn_verified_process"):
+            return self._contract_violation_result(
+                "ADAPTER_CONTRACT_VIOLATION: execute_signed_skill requires a valid InfalKernelBridge instance",
+                [],
+            )
+
+        verify_res = kernel.verify_signed_artifacts(
+            src_path,
+            ibc_path,
+            pub_key,
+            expected_src_sha256=expected_src_sha256,
+            expected_ibc_sha256=expected_ibc_sha256,
+        )
+        if not verify_res.get("ok"):
+            err_code = str(verify_res.get("error_code") or "SIGNED_SKILL_VERIFY_FAILED")
+            err_msg = str(verify_res.get("error") or err_code)
+            return {
+                "ok": False,
+                "blocked": True,
+                "runtime_estop_triggered": err_code == "VAULT_TAMPER_DETECTED",
+                "error_code": err_code,
+                "error": err_msg,
+                "stages": [{
+                    "name": f"🔐 签名技能正门验签拦截 ({err_code})",
+                    "ok": False,
+                    "ms": 0.0,
+                    "code": err_code,
+                    "detail": err_msg,
+                }],
+                "retries": 0,
+                "execution": None,
+            }
+
+        verified_src_sha = str(verify_res["src_sha256"])
+        verified_ibc_sha = str(verify_res["ibc_sha256"])
+
+        def _signed_runner(ctx: Dict[str, Any]) -> Dict[str, Any]:
+            if before_exec_hook is not None:
+                pre_abort = before_exec_hook(ctx)
+                if isinstance(pre_abort, dict) and (not pre_abort.get("ok", True)):
+                    return pre_abort
+            raw_exec = kernel._spawn_verified_process(
+                src_path,
+                ibc_path,
+                verified_src_sha,
+                verified_ibc_sha,
+                args=args,
+                cwd=cwd,
+                timeout=timeout,
+                cancel_token=cancel_token,
+                expected_generation=expected_generation,
+            )
+            if result_classifier is not None:
+                return result_classifier(raw_exec)
+            return raw_exec
+
+        return self.execute_guarded(
+            context if isinstance(context, dict) else {},
+            _signed_runner,
+            signal_provider=signal_provider,
+            cancel_token=cancel_token,
+            expected_generation=expected_generation,
+            baseline_signal=baseline_signal,
+            decision_payload=decision_payload,
+            valid_entity_ids=valid_entity_ids,
+        )

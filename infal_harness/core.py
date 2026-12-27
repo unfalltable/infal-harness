@@ -316,6 +316,220 @@ class InfalKernelBridge:
         rc, out, err = self.exec_cli(cmd, cwd=src_path.parent, timeout=timeout)
         return {"ok": rc == 0, "exit_code": rc, "stdout": out, "stderr": err}
 
+    def verify_signed_artifacts(
+        self,
+        src_path: Path,
+        ibc_path: Path,
+        pub_key: Path,
+        *,
+        expected_src_sha256: str = "",
+        expected_ibc_sha256: str = "",
+    ) -> Dict[str, Any]:
+        """Fail-closed cryptographic pre-execution verification (SHA-256 + Ed25519 + 12/12 MIT TCB)."""
+        sp = Path(src_path)
+        ip = Path(ibc_path)
+        pk = Path(pub_key)
+        if not sp.is_file() or not ip.is_file() or not pk.is_file():
+            return {
+                "ok": False,
+                "blocked": True,
+                "error_code": "SIGNED_SKILL_MISSING",
+                "error": f"SIGNED_SKILL_MISSING: required signed skill artifact missing (src={sp.is_file()}, ibc={ip.is_file()}, pubkey={pk.is_file()})",
+            }
+        actual_src_sha = sha256_file(sp)
+        actual_ibc_sha = sha256_file(ip)
+        if expected_src_sha256 and actual_src_sha != expected_src_sha256:
+            return {
+                "ok": False,
+                "blocked": True,
+                "error_code": "VAULT_TAMPER_DETECTED",
+                "error": "VAULT_TAMPER_DETECTED: .infal source SHA-256 mismatch against sealed digest",
+            }
+        if expected_ibc_sha256 and actual_ibc_sha != expected_ibc_sha256:
+            return {
+                "ok": False,
+                "blocked": True,
+                "error_code": "VAULT_TAMPER_DETECTED",
+                "error": "VAULT_TAMPER_DETECTED: .ibc.json SHA-256 mismatch against sealed digest",
+            }
+        vres = self.verify_ibc(ip, pk)
+        if not vres.get("ok"):
+            return {
+                "ok": False,
+                "blocked": True,
+                "error_code": "SIGNED_SKILL_VERIFY_FAILED",
+                "error": f"SIGNED_SKILL_VERIFY_FAILED: Ed25519 / 943-LOC MIT TCB audit failed ({str(vres.get('raw', ''))[:240]})",
+                "verify": vres,
+            }
+        return {
+            "ok": True,
+            "blocked": False,
+            "src_sha256": actual_src_sha,
+            "ibc_sha256": actual_ibc_sha,
+            "verify": vres,
+        }
+
+    def _spawn_verified_process(
+        self,
+        src_path: Path,
+        ibc_path: Path,
+        verified_src_sha256: str,
+        verified_ibc_sha256: str,
+        args: Sequence[str] = (),
+        *,
+        cwd: Optional[Path] = None,
+        timeout: float = 25.0,
+        cancel_token: Optional[Any] = None,
+        expected_generation: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Spawn `infal run` after sub-ms TOCTOU digest re-check and cancel-token registration."""
+        sp = Path(src_path)
+        ip = Path(ibc_path)
+        if (not sp.is_file()) or (not ip.is_file()):
+            return {
+                "ok": False,
+                "blocked": True,
+                "cancelled": False,
+                "exit_code": -1,
+                "stdout": "",
+                "stderr": "",
+                "error_code": "SIGNED_SKILL_MISSING",
+                "error": "SIGNED_SKILL_MISSING: skill artifact vanished before execution",
+            }
+        if sha256_file(sp) != verified_src_sha256 or sha256_file(ip) != verified_ibc_sha256:
+            return {
+                "ok": False,
+                "blocked": True,
+                "cancelled": False,
+                "exit_code": -1,
+                "stdout": "",
+                "stderr": "",
+                "error_code": "VAULT_TAMPER_DETECTED",
+                "error": "VAULT_TAMPER_DETECTED: artifact changed between cryptographic verification and process launch",
+            }
+        if cancel_token is not None and cancel_token.is_cancelled(expected_generation):
+            return {
+                "ok": False,
+                "blocked": True,
+                "cancelled": True,
+                "exit_code": -1,
+                "stdout": "",
+                "stderr": "ABORT_ESTOP_ACTIVE: 执行前已触发急停抢占取消",
+                "error_code": "ABORT_ESTOP_ACTIVE",
+                "error": "ABORT_ESTOP_ACTIVE: 执行前已触发急停抢占取消",
+            }
+        if not self.available():
+            raise FileNotFoundError("Infal CLI binary not found. Pass infal_bin='/path/to/infal'.")
+        cmd = [self.infal_bin, "run", str(sp)]
+        if args:
+            cmd.append("--")
+            cmd.extend(str(a) for a in args)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd or sp.parent),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if cancel_token is not None and not cancel_token.register_process(proc, expected_generation=expected_generation):
+            return {
+                "ok": False,
+                "blocked": True,
+                "cancelled": True,
+                "exit_code": -1,
+                "stdout": "",
+                "stderr": "ABORT_ESTOP_ACTIVE: 执行启动瞬间已触发急停抢占终止",
+                "error_code": "ABORT_ESTOP_ACTIVE",
+                "error": "ABORT_ESTOP_ACTIVE: 执行启动瞬间已触发急停抢占终止",
+            }
+        try:
+            out, err = proc.communicate(timeout=timeout)
+            rc = proc.returncode if proc.returncode is not None else -1
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            out, err = proc.communicate()
+            rc = -1
+            err = ((err or "") + "\nEXECUTION_TIMEOUT").strip()
+        finally:
+            if cancel_token is not None:
+                cancel_token.unregister_process(proc)
+        cancelled = bool(cancel_token is not None and cancel_token.is_cancelled(expected_generation))
+        return {
+            "ok": (rc == 0) and (not cancelled),
+            "blocked": cancelled,
+            "cancelled": cancelled,
+            "exit_code": rc,
+            "stdout": out or "",
+            "stderr": err or "",
+            "error_code": "ABORT_ESTOP_ACTIVE" if cancelled else ("" if rc == 0 else "RUNTIME_ERROR"),
+            "error": (
+                "ABORT_ESTOP_ACTIVE: 运行中被急停抢占终止"
+                if cancelled
+                else ("" if rc == 0 else ((out or "") + "\n" + (err or "")).strip()[:600])
+            ),
+        }
+
+    def run_verified_skill(
+        self,
+        src_path: Path,
+        ibc_path: Path,
+        pub_key: Path,
+        args: Sequence[str] = (),
+        *,
+        cwd: Optional[Path] = None,
+        timeout: float = 25.0,
+        cancel_token: Optional[Any] = None,
+        expected_generation: Optional[int] = None,
+        expected_src_sha256: str = "",
+        expected_ibc_sha256: str = "",
+    ) -> Dict[str, Any]:
+        """Front-door verifiable runner: ALWAYS verifies Ed25519 + 12/12 MIT TCB before launching `infal run`."""
+        if cancel_token is not None and cancel_token.is_cancelled(expected_generation):
+            return {
+                "ok": False,
+                "blocked": True,
+                "cancelled": True,
+                "exit_code": -1,
+                "stdout": "",
+                "stderr": "ABORT_ESTOP_ACTIVE: 执行前已触发急停抢占取消",
+                "error_code": "ABORT_ESTOP_ACTIVE",
+                "error": "ABORT_ESTOP_ACTIVE: 执行前已触发急停抢占取消",
+            }
+        v = self.verify_signed_artifacts(
+            src_path,
+            ibc_path,
+            pub_key,
+            expected_src_sha256=expected_src_sha256,
+            expected_ibc_sha256=expected_ibc_sha256,
+        )
+        if not v.get("ok"):
+            return {
+                "ok": False,
+                "blocked": True,
+                "cancelled": False,
+                "exit_code": -1,
+                "stdout": "",
+                "stderr": str(v.get("error") or ""),
+                "error_code": str(v.get("error_code") or "SIGNED_SKILL_VERIFY_FAILED"),
+                "error": str(v.get("error") or ""),
+            }
+        return self._spawn_verified_process(
+            src_path,
+            ibc_path,
+            str(v["src_sha256"]),
+            str(v["ibc_sha256"]),
+            args=args,
+            cwd=cwd,
+            timeout=timeout,
+            cancel_token=cancel_token,
+            expected_generation=expected_generation,
+        )
+
 
 # =============================================================================
 # 4-Tier Bounded SQLite Memory Store
