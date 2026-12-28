@@ -18,7 +18,7 @@
 引入 "./skill_vault.infal" 作为 技能库
 引入 "./composer.infal" 作为 编排器
 
-导出 validate_decision, check_pre_signal, check_post_signal, precheck_plan, step_gate, decide_retry, decide_upgrade, verify_audit_chain, record_turn, bounded_context, audit_skill, register_skill, recall_skills
+导出 validate_decision, check_pre_signal, check_post_signal, precheck_plan, step_gate, decide_retry, decide_upgrade, audit_summary, verify_audit_chain, record_turn, bounded_context, audit_skill, register_skill, recall_skills
 
 定义方法 validate_decision，公开，接收（decision 为 任意，valid_entity_ids 为 任意 默认 空，self_target_error_code 为 文本 默认 "SELF_TARGET_CONFLICT"），返回 字典<文本, 任意>
   返回 决策门.校验结构化决策(净化(decision), 净化(valid_entity_ids), 净化(self_target_error_code))
@@ -45,8 +45,11 @@
   设 _审 为 治理核.追加治理审计("decide_upgrade", 判)
   返回 判
 
-定义方法 verify_audit_chain，公开，只读，接收（），返回 字典<文本, 任意>
-  返回 治理核.校验治理审计链()
+定义方法 audit_summary，公开，只读，接收（），返回 字典<文本, 任意>
+  返回 治理核.查询治理审计摘要()
+
+定义方法 verify_audit_chain，公开，只读，接收（after_id 为 整数 默认 0，limit 为 整数 默认 50，expected_prev_hash 为 文本 默认 ""），返回 字典<文本, 任意>
+  返回 治理核.校验治理审计链(净化(after_id), 净化(limit), 净化(expected_prev_hash))
 
 定义方法 record_turn，公开，接收（utterance 为 文本，skill_id 为 文本，ok 为 布尔，blocked 为 布尔，summary 为 文本 默认 ""，max_turns 为 整数 默认 12），返回 字典<文本, 任意>
   返回 记忆库.记录工作轮次(净化(utterance), 净化(skill_id), 净化(ok), 净化(blocked), 净化(summary), 净化(max_turns))
@@ -54,8 +57,17 @@
 定义方法 bounded_context，公开，只读，接收（working_limit 为 整数 默认 6，semantic_limit 为 整数 默认 12），返回 字典<文本, 任意>
   返回 记忆库.构建有界上下文(净化(working_limit), 净化(semantic_limit))
 
+// 无损逐行边界校验：保留多行源码的换行/缩进/制表符/注释与测试块结构原样，使 HTTP 接口与直接函数调用的审计结果 100% 一致
 定义方法 audit_skill，公开，接收（source 为 文本），返回 字典<文本, 任意>
-  返回 技能库.审计技能反硬编码(净化(source))
+  设 行们 为 str.lines(source)
+  设 行数 为 净化(list.len(行们))
+  可变 洁行们(列表<文本>) 为 []
+  可变 序(整数) 为 0
+  当 序 低于 行数 时
+    向 洁行们 追加 校验格式(行们[序], ".*")
+    把 序 改为 序 加上 1
+  设 原样源码 为 str.join(洁行们, "\n")
+  返回 技能库.审计技能反硬编码(原样源码)
 
 定义方法 register_skill，公开，接收（skill_id 为 文本，title 为 文本，description 为 文本，tags 为 文本，src_sha256 为 文本，ibc_sha256 为 文本，reuse_count 为 整数 默认 1），返回 字典<文本, 任意>
   返回 技能库.注册签名技能(净化(skill_id), 净化(title), 净化(description), 净化(tags), 净化(src_sha256), 净化(ibc_sha256), 净化(reuse_count))

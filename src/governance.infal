@@ -5,7 +5,7 @@
 底线：最大本地操作 200000
 底线：允许表 governance_audit
 
-导出 裁决宪法升级权责分离, 裁决技能蒸馏入库, 裁决技能合并生命周期, 裁决闭环重试预算, 裁决自主模式晋升, 确保治理审计表, 追加治理审计, 校验治理审计链
+导出 裁决宪法升级权责分离, 裁决技能蒸馏入库, 裁决技能合并生命周期, 裁决闭环重试预算, 裁决自主模式晋升, 确保治理审计表, 追加治理审计, 查询治理审计摘要, 校验治理审计链
 
 // 1. 宪法升级权责分离裁决：执行 AI 绝不可自批自改安全宪法，必须人类显式签字且通过预验真
 定义方法 裁决宪法升级权责分离，纯函数，关键规则，接收（人类已签字 为 布尔，预验真通过 为 布尔，标题长度 为 整数，提案号非空 为 布尔），返回 字典<文本, 任意>
@@ -73,7 +73,7 @@
     返回 {"allow": 假, "code": "HUMAN_APPROVAL_REQUIRED"}
   返回 {"allow": 真, "code": "ALLOW_AUTONOMOUS_PROMOTION"}
 
-// 6. SQLite SHA-256 哈希链防篡改审计账本
+// 6. SQLite SHA-256 哈希链防篡改审计账本（原子 BEGIN IMMEDIATE 事务写 + 有界游标分页验链）
 定义方法 确保治理审计表，接收（），返回 布尔
   设 _建 为 建表("CREATE TABLE IF NOT EXISTS governance_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, action TEXT NOT NULL, verdict_json TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL)", [])
   返回 真
@@ -82,37 +82,85 @@
   设 _就绪 为 确保治理审计表()
   设 洁动作 为 净化(str.trim(动作))
   设 裁决文 为 转JSON(裁决)
-  设 末行们 为 查数据("SELECT entry_hash FROM governance_audit ORDER BY id DESC LIMIT 1", [])
+  设 _开 为 开启事务()
   可变 前哈希(文本) 为 "0000000000000000000000000000000000000000000000000000000000000000"
-  如果 list.len(末行们) 超过 0 则
-    把 前哈希 改为 净化(转文本(末行们[0]["entry_hash"]))
-  设 时刻 为 time.now_ms()
-  设 载荷 为 前哈希 拼上 "|" 拼上 转文本(时刻) 拼上 "|" 拼上 洁动作 拼上 "|" 拼上 裁决文
-  设 本哈希 为 crypto.sha256(载荷)
-  设 写果 为 改数据("INSERT INTO governance_audit (ts_ms, action, verdict_json, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?)", [时刻, 洁动作, 裁决文, 前哈希, 本哈希])
+  可变 本哈希(文本) 为 ""
+  可变 写果(字典<文本, 任意>) 为 {}
+  尝试
+    设 末行们 为 查数据("SELECT entry_hash FROM governance_audit ORDER BY id DESC LIMIT 1", [])
+    如果 list.len(末行们) 超过 0 则
+      把 前哈希 改为 净化(转文本(末行们[0]["entry_hash"]))
+    设 时刻 为 time.now_ms()
+    设 载荷 为 前哈希 拼上 "|" 拼上 转文本(时刻) 拼上 "|" 拼上 洁动作 拼上 "|" 拼上 裁决文
+    把 本哈希 改为 crypto.sha256(载荷)
+    把 写果 改为 改数据("INSERT INTO governance_audit (ts_ms, action, verdict_json, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?)", [时刻, 洁动作, 裁决文, 前哈希, 本哈希])
+    设 _提 为 提交事务()
+  捕获 事务错
+    设 _滚 为 回滚事务()
+    抛出 事务错
   返回 {"ok": 真, "id": 写果["lastInsertRowId"], "prev_hash": 前哈希, "entry_hash": 本哈希}
 
-定义方法 校验治理审计链，只读，接收（），返回 字典<文本, 任意>
+// O(1) 审计账本头摘要查询（绝不随历史记录增长触发步数预算上限）
+定义方法 查询治理审计摘要，只读，接收（），返回 字典<文本, 任意>
+  尝试
+    设 计行 为 查数据("SELECT COUNT(*) AS cnt FROM governance_audit", [])
+    设 总数 为 转整数(净化(转文本(计行[0]["cnt"])))
+    如果 总数 等于 0 则
+      返回 {"ok": 真, "count": 0, "head_id": 0, "head_hash": "0000000000000000000000000000000000000000000000000000000000000000"}
+    设 末行 为 查数据("SELECT id, entry_hash FROM governance_audit ORDER BY id DESC LIMIT 1", [])
+    返回 {"ok": 真, "count": 总数, "head_id": 转整数(净化(转文本(末行[0]["id"]))), "head_hash": 净化(转文本(末行[0]["entry_hash"]))}
+  捕获 _未建表
+    返回 {"ok": 真, "count": 0, "head_id": 0, "head_hash": "0000000000000000000000000000000000000000000000000000000000000000"}
+
+// 有界游标分页校验哈希链：单次最多校验 50 条（严格有界 O(1) 步数，支持任意百万级长链分页续验）
+定义方法 校验治理审计链，只读，接收（起始编号 为 整数 默认 0，页大小 为 整数 默认 50，期望前链入参 为 文本 默认 ""），返回 字典<文本, 任意>
+  设 创世哈希 为 "0000000000000000000000000000000000000000000000000000000000000000"
+  可变 起点(整数) 为 起始编号
+  如果 起点 低于 0 则
+    把 起点 改为 0
+  可变 页限(整数) 为 页大小
+  如果 页限 低于 1 则
+    把 页限 改为 1
+  如果 页限 超过 50 则
+    把 页限 改为 50
+  可变 总数(整数) 为 0
   可变 行们(列表<字典<文本, 任意>>) 为 []
   尝试
-    把 行们 改为 查数据("SELECT id, ts_ms, action, verdict_json, prev_hash, entry_hash FROM governance_audit ORDER BY id ASC", [])
+    设 计行 为 查数据("SELECT COUNT(*) AS cnt FROM governance_audit", [])
+    把 总数 改为 转整数(净化(转文本(计行[0]["cnt"])))
+    把 行们 改为 查数据("SELECT id, ts_ms, action, verdict_json, prev_hash, entry_hash FROM governance_audit WHERE id > ? ORDER BY id ASC LIMIT ?", [起点, 页限 加上 1])
   捕获 _未建表
-    返回 {"ok": 真, "code": "AUDIT_CHAIN_INTACT", "count": 0, "head_hash": "0000000000000000000000000000000000000000000000000000000000000000"}
-  可变 期望前链(文本) 为 "0000000000000000000000000000000000000000000000000000000000000000"
+    返回 {"ok": 真, "code": "AUDIT_CHAIN_INTACT", "count": 0, "total_count": 0, "checked": 0, "has_more": 假, "next_after_id": 0, "next_prev_hash": 创世哈希, "head_hash": 创世哈希}
+  可变 有下一页(布尔) 为 假
+  可变 本页数(整数) 为 list.len(行们)
+  如果 本页数 超过 页限 则
+    把 有下一页 改为 真
+    把 本页数 改为 页限
+  可变 期望前链(文本) 为 创世哈希
+  设 洁入前 为 净化(str.trim(期望前链入参))
+  如果 str.len(洁入前) 超过 0 则
+    把 期望前链 改为 洁入前
+  否则 如果 起点 超过 0 则
+    设 前行们 为 查数据("SELECT entry_hash FROM governance_audit WHERE id <= ? ORDER BY id DESC LIMIT 1", [起点])
+    如果 list.len(前行们) 超过 0 则
+      把 期望前链 改为 净化(转文本(前行们[0]["entry_hash"]))
+  可变 末编号(整数) 为 起点
   可变 序(整数) 为 0
-  当 序 低于 list.len(行们) 时
+  当 序 低于 本页数 时
     设 行 为 行们[序]
+    设 行号 为 转整数(净化(转文本(行["id"])))
     设 行前 为 净化(转文本(行["prev_hash"]))
     如果 行前 不是 期望前链 则
-      返回 {"ok": 假, "code": "CHAIN_LINK_BROKEN", "broken_id": 行["id"], "checked": 序}
+      返回 {"ok": 假, "code": "CHAIN_LINK_BROKEN", "broken_id": 行号, "checked": 序, "total_count": 总数}
     设 载荷 为 行前 拼上 "|" 拼上 净化(转文本(行["ts_ms"])) 拼上 "|" 拼上 净化(转文本(行["action"])) 拼上 "|" 拼上 净化(转文本(行["verdict_json"]))
     设 实算 为 crypto.sha256(载荷)
     设 存哈 为 净化(转文本(行["entry_hash"]))
     如果 crypto.constant_time_eq(实算, 存哈) 等于 假 则
-      返回 {"ok": 假, "code": "ENTRY_HASH_TAMPERED", "broken_id": 行["id"], "checked": 序}
+      返回 {"ok": 假, "code": "ENTRY_HASH_TAMPERED", "broken_id": 行号, "checked": 序, "total_count": 总数}
     把 期望前链 改为 存哈
+    把 末编号 改为 行号
     把 序 改为 序 加上 1
-  返回 {"ok": 真, "code": "AUDIT_CHAIN_INTACT", "count": list.len(行们), "head_hash": 期望前链}
+  返回 {"ok": 真, "code": "AUDIT_CHAIN_INTACT", "count": 总数, "total_count": 总数, "checked": 本页数, "has_more": 有下一页, "next_after_id": 末编号, "next_prev_hash": 期望前链, "head_hash": 期望前链}
 
 性质 未获人类签字绝不放行宪法升级，对于（标题长: 整数[0..64]），次数 64
   设 判 为 裁决宪法升级权责分离(假, 真, 标题长, 真)
