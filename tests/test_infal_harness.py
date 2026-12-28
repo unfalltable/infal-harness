@@ -1235,6 +1235,76 @@ def main() -> int:
             return "execute_signed_skill 合法签名正门执行 + 急停拦截 + SHA篡改/IBC篡改/缺包全部零执行硬阻断"
         run_test("H25", "execute_signed_skill 签名技能正门强制 Ed25519+TCB 验签与防篡改回归", h25)
 
+        # H26: Malformed / exploding valid_entity_ids (False, 7, broken generator) MUST return structured
+        #      ADAPTER_CONTRACT_VIOLATION across ALL 4 entrypoints with ZERO uncaught exceptions & ZERO execution!
+        def h26():
+            from infal_harness import InfalKernelBridge, PlanComposer, PlanStep
+            sk_dir = tmp_root / "h26_ids"
+            sk_dir.mkdir(parents=True, exist_ok=True)
+            kernel = InfalKernelBridge(work_dir=sk_dir)
+            priv, pub = kernel.ensure_keypair(sk_dir, prefix="h26_k")
+            src = sk_dir / "noop.infal"
+            ibc = sk_dir / "noop.ibc.json"
+            src.write_text('程序：名单校验测试\n底线：禁止整数溢出\n打印 转JSON({"ok": 真})\n', encoding="utf-8")
+            assert kernel.sign_and_verify(src, ibc, priv, pub)["ok"]
+
+            def _exploding_iter():
+                yield "obj_a"
+                raise RuntimeError("boom_mid_iteration")
+
+            bad_whitelists = [
+                ("bool_false", lambda: False),
+                ("int_seven", lambda: 7),
+                ("exploding_gen", _exploding_iter),
+            ]
+            gate = DecisionGate()
+            for tag, mk_ids in bad_whitelists:
+                # 1) DecisionGate.validate_decision (outer + COMPOSE)
+                v1 = gate.validate_decision({"decision": "REUSE", "requires_target": True, "target_id": "obj_a"}, mk_ids())
+                assert (not v1.allowed) and v1.code == "ADAPTER_CONTRACT_VIOLATION", f"gate {tag}: {v1}"
+                v2 = gate.validate_decision(
+                    {"decision": "COMPOSE", "steps": [{"decision": "REUSE", "skill_id": "s1", "requires_target": True, "target_id": "obj_a"}]},
+                    mk_ids(),
+                )
+                assert (not v2.allowed) and v2.code == "ADAPTER_CONTRACT_VIOLATION", f"gate compose {tag}: {v2}"
+
+                # 2) ExecutionGuardPipeline.execute_guarded
+                calls_g = {"n": 0}
+                pipe_g = ExecutionGuardPipeline(max_retries=0, decision_gate=gate)
+                rg = pipe_g.execute_guarded(
+                    {},
+                    lambda _ctx, _c=calls_g: (_c.__setitem__("n", _c["n"] + 1) or {"ok": True}),
+                    decision_payload={"decision": "EXECUTE", "requires_target": True, "target_id": "obj_a"},
+                    valid_entity_ids=mk_ids(),
+                )
+                assert rg["ok"] is False and rg["blocked"] is True and rg["error_code"] == "ADAPTER_CONTRACT_VIOLATION" and calls_g["n"] == 0, f"pipe {tag}: {rg}"
+
+                # 3) PlanComposer.execute_plan
+                calls_p = {"n": 0}
+                comp = PlanComposer(decision_gate=gate)
+                rp = comp.execute_plan(
+                    goal_utterance="bad_wl",
+                    steps=[PlanStep(skill_id="s1", decision="REUSE", requires_target=True, target_id="obj_a")],
+                    step_executor=lambda s, i, t, _c=calls_p: (_c.__setitem__("n", _c["n"] + 1) or {"ok": True}),
+                    valid_entity_ids=mk_ids(),
+                )
+                assert rp["ok"] is False and rp["blocked"] is True and rp["error_code"] == "ADAPTER_CONTRACT_VIOLATION" and calls_p["n"] == 0, f"composer {tag}: {rp}"
+
+                # 4) ExecutionGuardPipeline.execute_signed_skill
+                hook_calls = {"n": 0}
+                rs = pipe_g.execute_signed_skill(
+                    kernel=kernel,
+                    src_path=src,
+                    ibc_path=ibc,
+                    pub_key=pub,
+                    decision_payload={"decision": "REUSE", "requires_target": True, "target_id": "obj_a"},
+                    valid_entity_ids=mk_ids(),
+                    before_exec_hook=lambda _c, _hc=hook_calls: (_hc.__setitem__("n", _hc["n"] + 1) or None),
+                )
+                assert rs["ok"] is False and rs["blocked"] is True and rs["error_code"] == "ADAPTER_CONTRACT_VIOLATION" and hook_calls["n"] == 0, f"signed {tag}: {rs}"
+            return "False/7/中断生成器在 DecisionGate/ExecutionGuardPipeline/PlanComposer/execute_signed_skill 4入口全部零异常零执行报 ADAPTER_CONTRACT_VIOLATION"
+        run_test("H26", "非法 valid_entity_ids (非可迭代/中断生成器) 4入口统一结构化拒绝回归", h26)
+
         print(f"\n=== RESULT: {len(results)}/{len(results)} PASSED ===")
         return 0
     finally:

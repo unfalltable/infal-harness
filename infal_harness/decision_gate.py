@@ -65,23 +65,46 @@ def _is_strict_nonempty_str(val: Any, max_len: int = MAX_ID_LEN) -> bool:
     return isinstance(val, str) and bool(val.strip()) and len(val) <= max_len
 
 
+def materialize_entity_ids(
+    valid_entity_ids: Any,
+) -> Tuple[Optional[List[Any]], Optional[str]]:
+    """
+    Safely materialize a caller-supplied entity ID iterable ONCE without leaking
+    `TypeError` (e.g. `False`, `7`) or mid-iteration `RuntimeError` exceptions.
+    Returns `(items_or_none, error_or_none)`.
+    """
+    if valid_entity_ids is None:
+        return None, None
+    if isinstance(valid_entity_ids, (str, bytes, dict, bool, int, float)):
+        return (
+            None,
+            f"ADAPTER_CONTRACT_VIOLATION: valid_entity_ids 必须为字符串 ID 列表或集合 (type={type(valid_entity_ids).__name__})",
+        )
+    try:
+        items = list(valid_entity_ids)
+    except Exception as exc:
+        return (
+            None,
+            f"ADAPTER_CONTRACT_VIOLATION: valid_entity_ids 不可迭代或迭代异常 ({type(exc).__name__}: {str(exc)[:120]})",
+        )
+    return items, None
+
+
 def validate_entity_ids(
     valid_entity_ids: Optional[Iterable[Any]],
 ) -> Tuple[Optional[Set[str]], Optional[str]]:
     """
     Strictly validate caller-supplied canonical entity ID collection.
     Every ID MUST be a non-empty `str` (<= 128 chars). Non-string / malformed values
-    (e.g. `10**5000`, dicts, None) fail closed with `ADAPTER_CONTRACT_VIOLATION`.
+    (e.g. `10**5000`, dicts, None, non-iterables, failing iterators) fail closed with
+    `ADAPTER_CONTRACT_VIOLATION`.
     """
-    if valid_entity_ids is None:
+    items, mat_err = materialize_entity_ids(valid_entity_ids)
+    if mat_err is not None:
+        return None, mat_err
+    if items is None:
         return None, None
-    if isinstance(valid_entity_ids, (str, bytes, dict)):
-        return None, "ADAPTER_CONTRACT_VIOLATION: valid_entity_ids 必须为字符串 ID 列表或集合"
     out: Set[str] = set()
-    try:
-        items = list(valid_entity_ids)
-    except Exception:
-        return None, "ADAPTER_CONTRACT_VIOLATION: valid_entity_ids 不可迭代"
     for idx, item in enumerate(items):
         if not _is_strict_nonempty_str(item, MAX_ID_LEN):
             return (
@@ -148,12 +171,15 @@ class DecisionGate:
         def _emit(v: DecisionVerdict) -> DecisionVerdict:
             return self._record(v) if record_stats else v
 
-        # Materialize one-shot iterables once so recursive COMPOSE step checks don't see an exhausted iterator
-        eff_valid_ids = (
-            list(valid_entity_ids)
-            if (valid_entity_ids is not None and not isinstance(valid_entity_ids, (list, tuple, set, frozenset, str, bytes, dict)))
-            else valid_entity_ids
-        )
+        # Materialize one-shot iterables safely once so recursive COMPOSE step checks don't exhaust iterators or raise
+        eff_valid_ids, mat_err = materialize_entity_ids(valid_entity_ids)
+        if mat_err is not None:
+            return _emit(DecisionVerdict(
+                allowed=False,
+                action=IntentAction.CLARIFY_REQUIRED.value,
+                code="ADAPTER_CONTRACT_VIOLATION",
+                reason=mat_err,
+            ))
         id_set, id_err = validate_entity_ids(eff_valid_ids)
         if id_err is not None:
             return _emit(DecisionVerdict(

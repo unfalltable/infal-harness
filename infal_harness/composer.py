@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from .decision_gate import DecisionGate, IntentAction
+from .decision_gate import DecisionGate, IntentAction, materialize_entity_ids
 from .guards import ExecutionCancelToken, SignalProviderFn, is_signal_halted
 
 
@@ -80,12 +80,20 @@ class PlanComposer:
                 "elapsed_ms": 0.0,
             }
 
-        # Materialize one-shot iterables once so outer & per-step validations see identical IDs
-        eff_entity_ids = (
-            list(valid_entity_ids)
-            if (valid_entity_ids is not None and not isinstance(valid_entity_ids, (list, tuple, set, frozenset, str, bytes, dict)))
-            else valid_entity_ids
-        )
+        # Materialize one-shot iterables safely once so outer & per-step validations see identical IDs without TypeError/RuntimeError
+        eff_entity_ids, mat_err = materialize_entity_ids(valid_entity_ids)
+        if mat_err is not None:
+            return {
+                "ok": False,
+                "blocked": True,
+                "runtime_estop_triggered": False,
+                "composed_plan": True,
+                "step_count": total,
+                "steps": [],
+                "error_code": "ADAPTER_CONTRACT_VIOLATION",
+                "error": mat_err,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+            }
         hold_step_indices: set[int] = set()
         # Atomic pre-validation across ALL steps via DecisionGate BEFORE Step 1 runs!
         gate = self.decision_gate

@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
-from .decision_gate import DecisionGate, DecisionVerdict, IntentAction
+from .decision_gate import DecisionGate, DecisionVerdict, IntentAction, materialize_entity_ids
 
 INT64_MIN = -(1 << 63)
 INT64_MAX = (1 << 63) - 1
@@ -989,6 +989,10 @@ class ExecutionGuardPipeline:
                 [],
             )
 
+        eff_valid_ids, mat_err = materialize_entity_ids(valid_entity_ids)
+        if mat_err is not None:
+            return self._contract_violation_result(mat_err, [])
+
         verify_res = kernel.verify_signed_artifacts(
             src_path,
             ibc_path,
@@ -1047,5 +1051,5 @@ class ExecutionGuardPipeline:
             expected_generation=expected_generation,
             baseline_signal=baseline_signal,
             decision_payload=decision_payload,
-            valid_entity_ids=valid_entity_ids,
+            valid_entity_ids=eff_valid_ids,
         )
