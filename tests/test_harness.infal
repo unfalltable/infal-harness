@@ -29,6 +29,10 @@
   断言 外坏["allowed"] 等于 假 且 外坏["code"] 等于 "TARGET_ENTITY_NOT_FOUND"，说明 "COMPOSE 外层目标越界必拒"
   设 合法 为 底座.校验结构化决策({"decision": "COMPOSE", "steps": [{"decision": "REUSE", "requires_target": 真, "target_id": "a"}, {"decision": "HOLD_NO_OP"}]}, ["a", "b"])
   断言 合法["allowed"] 等于 真 且 合法["step_count"] 等于 2，说明 "合法 COMPOSE 原子通过"
+  // P0-2 回归：HOLD_NO_OP 声明 requires_target 或 destination_entity_id 时同样必须校验实体白名单
+  断言 底座.校验结构化决策({"decision": "HOLD_NO_OP", "requires_target": 真, "target_id": "a"}, 空)["code"] 等于 "ENTITY_WHITELIST_REQUIRED"，说明 "HOLD_NO_OP 缺白名单必拒"
+  断言 底座.校验结构化决策({"decision": "HOLD_NO_OP", "requires_target": 真, "target_id": "ghost"}, ["a"])["code"] 等于 "TARGET_ENTITY_NOT_FOUND"，说明 "HOLD_NO_OP 越界目标必拒"
+  断言 底座.校验结构化决策({"decision": "COMPOSE", "steps": [{"decision": "HOLD_NO_OP", "requires_target": 真, "target_id": "a"}]}, 空)["code"] 等于 "ENTITY_WHITELIST_REQUIRED"，说明 "COMPOSE 内 HOLD_NO_OP 缺白名单必拒"
 
 测试 H02_运行信号严格契约与跨代多集连续性门禁
   // 跨代 1+1 / 2+1 / 1+2 / 2+2 同名令牌精确计数
@@ -50,10 +54,15 @@
 测试 H03_多步原子编排与执行前最终取消检查
   断言 底座.预审多步原子计划([{"decision": "", "skill_id": "s1"}], ["a"])["error_code"] 等于 "INVALID_DECISION_PAYLOAD"，说明 "空字符串 decision 必拒"
   断言 底座.预审多步原子计划([{"decision": 假, "skill_id": "s1"}], ["a"])["error_code"] 等于 "INVALID_DECISION_PAYLOAD"，说明 "非字符串 decision 必拒"
-  设 末步取消 为 底座.核验步前执行门禁(1, 2, 假, {"halted": 假, "epoch": 1}, {"halted": 假, "epoch": 1}, 假)
-  设 显式取消 为 底座.核验步前执行门禁(1, 1, 真, {"halted": 假, "epoch": 1}, {"halted": 假, "epoch": 1}, 假)
+  设 末步取消 为 底座.核验步前执行门禁(1, 2, 假, {"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": []}, 假)
+  设 显式取消 为 底座.核验步前执行门禁(1, 1, 真, {"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": []}, 假)
   断言 末步取消["allow_exec"] 等于 假 且 末步取消["error_code"] 等于 "ABORT_ESTOP_ACTIVE"，说明 "代次推进触发最终取消拦截"
   断言 显式取消["allow_exec"] 等于 假 且 显式取消["error_code"] 等于 "ABORT_ESTOP_ACTIVE"，说明 "显式取消标志触发最终取消拦截"
+  // P0-1 回归：单步门禁缺 epoch/incident_tokens 或显式 null 必拒
+  断言 底座.核验步前执行门禁(1, 1, 假, 空, {"halted": 假, "incident_tokens": []}, 假)["allow_exec"] 等于 假，说明 "缺 epoch 必拒"
+  断言 底座.核验步前执行门禁(1, 1, 假, 空, {"halted": 假, "epoch": 1}, 假)["allow_exec"] 等于 假，说明 "缺 incident_tokens 必拒"
+  断言 底座.核验步前执行门禁(1, 1, 假, 空, {"halted": 假, "epoch": 1, "incident_tokens": 空}, 假)["allow_exec"] 等于 假，说明 "incident_tokens=null 必拒"
+  断言 底座.核验步前执行门禁(1, 1, 假, 空, {"halted": 假, "epoch": 1, "incident_tokens": [], "reason": 空}, 假)["allow_exec"] 等于 假，说明 "reason=null 必拒"
 
 测试 H04_治理权责分离与SQLite哈希链审计防篡改
   设 拒1 为 底座.裁决宪法升级权责分离(假, 真, 10, 真)
@@ -72,6 +81,10 @@
   设 码 为 "设 参数 为 proc.args()\n打印 参数[0]\n"
   设 字 为 "{\"signed\":true}"
   断言 底座.审计技能反硬编码(码)["ok"] 等于 真，说明 "纯参数化技能通过反硬编码审计"
+  // P0-3 回归：字符串常量内夹带 "公开" 或 "proc.args()" 不得绕过参数化审计
+  断言 底座.审计技能反硬编码("设 提示 为 \"公开\"\n打印 提示\n")["ok"] 等于 假，说明 "字符串字面量中出现公开不得绕过参数化审计"
+  断言 底座.审计技能反硬编码("设 提示 为 \"proc.args()\"\n打印 提示\n")["ok"] 等于 假，说明 "字符串字面量中出现 proc.args() 不得绕过参数化审计"
+  断言 底座.审计技能反硬编码("定义方法 执行，公开，接收（目标 为 文本），返回 文本\n  返回 目标\n")["ok"] 等于 真，说明 "真实公开方法声明必须放行"
   设 _r1 为 底座.注册签名技能("sk_clean_01", "安全调度任务", "动态调度指定目标", "调度 任务 目标", crypto.sha256(码), crypto.sha256(字), 3)
   断言 底座.校验技能防篡改("sk_clean_01", 码, 字)["ok"] 等于 真，说明 "原封摘要验签放行"
   断言 底座.校验技能防篡改("sk_clean_01", 码 拼上 " ", 字)["code"] 等于 "VAULT_TAMPER_DETECTED"，说明 "篡改源码立即报 VAULT_TAMPER_DETECTED"

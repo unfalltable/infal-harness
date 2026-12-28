@@ -82,7 +82,7 @@
   设 好计 为 预审多步原子计划([{"decision": "REUSE", "requires_target": 真, "target_id": "a"}, {"decision": "HOLD_NO_OP"}], ["a", "b"])
   断言 好计["ok"] 等于 真 且 list.len(好计["hold_step_indices"]) 等于 1 且 好计["hold_step_indices"][0] 等于 1，说明 "合法多步计划应识别第 2 步为 HOLD_NO_OP"
   // 4) 执行前代次变化（抢占取消）立即拦截零执行
-  设 取消判 为 核验步前执行门禁(1, 2, 假, {"halted": 假, "epoch": 1}, {"halted": 假, "epoch": 1}, 假)
+  设 取消判 为 核验步前执行门禁(1, 2, 假, {"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": []}, 假)
   断言 取消判["allow_exec"] 等于 假 且 取消判["error_code"] 等于 "ABORT_ESTOP_ACTIVE"，说明 "代次变化必须触发最终取消阻断"
   // 5) 步前新增事故立即拦截
   设 事故判 为 核验步前执行门禁(1, 1, 假, {"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": ["FAULT"]}, 假)

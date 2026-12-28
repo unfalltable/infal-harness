@@ -32,19 +32,31 @@ Any input violating these contracts returns a structured rejection object (`ADAP
 ### 2.1 `RuntimeSignal` Contract (`src/signal_guard.infal`)
 | Field | Required Type & Bounds | On Violation |
 |---|---|---|
-| `halted` | Strict `bool` | `ADAPTER_CONTRACT_VIOLATION` |
-| `epoch` | Strict `int` | `ADAPTER_CONTRACT_VIOLATION` |
-| `incident_tokens` | `list<string>`, max `256` items, each non-empty `<= 256` chars | `ADAPTER_CONTRACT_VIOLATION` |
-| `reason` | Optional `string` (`<= 512` chars) | `ADAPTER_CONTRACT_VIOLATION` |
+| `halted` | **Required**, strict `bool` | `ADAPTER_CONTRACT_VIOLATION` |
+| `epoch` | **Required**, strict `i64` integer (omitting or `null` forbidden) | `ADAPTER_CONTRACT_VIOLATION` |
+| `incident_tokens` | **Required**, `list<string>`, max `256` items, each non-empty `<= 256` chars (omitting or `null` forbidden) | `ADAPTER_CONTRACT_VIOLATION` |
+| `reason` | Optional key (omit when unused); when present MUST be `string` (`<= 512` chars; explicit `null` forbidden) | `ADAPTER_CONTRACT_VIOLATION` |
 | Unknown keys | Forbidden | `ADAPTER_CONTRACT_VIOLATION` |
 
 ### 2.2 `DecisionGate` Contract (`src/decision_gate.infal`)
 - `decision` is strictly required (no implicit default).
 - `implicit_fallback: true` is unconditionally rejected (`IMPLICIT_FALLBACK_FORBIDDEN`).
-- When `requires_target: true` or `destination_entity_id` is provided, `valid_entity_ids` MUST be a list of non-empty strings (`<= 128` chars each); otherwise `ENTITY_WHITELIST_REQUIRED` or `ADAPTER_CONTRACT_VIOLATION`.
+- When `requires_target: true` or `destination_entity_id` is provided (including on `HOLD_NO_OP` and inside `COMPOSE` steps), `valid_entity_ids` MUST be a list of non-empty strings (`<= 128` chars each); otherwise `ENTITY_WHITELIST_REQUIRED` or `ADAPTER_CONTRACT_VIOLATION`.
 - Top-level `COMPOSE` validates both outer entity constraints and every inner step atomically before execution.
 
-## 3. Explicit Non-Goals (Upper-Layer Application & Adapter Responsibilities)
+### 2.3 Audit Ledger Contract (`src/governance.infal`, `src/server.infal`)
+- All audit appends run inside an atomic SQLite `BEGIN IMMEDIATE` write transaction (`开启事务`/`提交事务`/`回滚事务`) to prevent concurrent chain forks.
+- `audit_summary` provides an $O(1)$ single-statement read snapshot of `{count, head_id, head_hash}`.
+- `verify_audit_chain(after_id=0, limit=50, expected_prev_hash="")` enforces bounded cursor pagination (`limit <= 50`) so chains of arbitrary length verify without hitting per-request VM step budgets.
+
+## 3. Four-Layer Responsibility & Contract-Based QA Boundary
+
+| Layer | Repository | Guaranteed (Defects Count Here) | Explicitly Out of Scope (Caller / Application Responsibility) |
+|---|---|---|---|
+| **1. Kernel & TCB** | `infal` binary (`pons-core`) | Static types/effects/taint non-interference, exact declared resource budgets, Ed25519 + 12/12 MIT TCB, VM/JIT parity, SQLite explicit tx atomicity | Business correctness, application algorithm complexity, caller forgetting explicit transactions |
+| **2. Studio** | `infal studio` | Rule approval -> signed record -> generated `.infal` -> execution consistency, conflict & stale-proposal rejection | Domain threshold choices (financial limits, physical clearances) |
+| **3. Runtime Harness** | `infal-harness` | All invariants explicitly listed in §§1–2 of this `CONTRACT.md` | Natural-language understanding/disambiguation, domain constitutions, hardware protocol decoding, physical sensor verification |
+| **4. Reference Demos** | `infal/examples/*` | End-to-end integration examples only | Not a proxy for language kernel or harness contract compliance |
 
 `infal-harness` intentionally excludes and delegates to upper-layer applications:
 - **Domain-specific safety rules** (3D robot fences, financial ledgers, industry tolerances) — owned by each application's `.infal` constitution or Studio pack.

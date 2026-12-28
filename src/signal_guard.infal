@@ -19,32 +19,29 @@
     把 键序 改为 键序 加上 1
   如果 map.has(信号, "halted") 等于 假 或 type.of(信号["halted"]) 不是 "bool" 则
     返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: halted 必须为严格布尔值"}
-  可变 代次(整数) 为 0
-  如果 map.has(信号, "epoch") 等于 真 则
-    如果 type.of(信号["epoch"]) 不是 "i64" 则
-      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: epoch 必须为严格 64 位整数 (type=" 拼上 type.of(信号["epoch"]) 拼上 ")"}
-    把 代次 改为 转整数(信号["epoch"])
+  如果 map.has(信号, "epoch") 等于 假 或 type.of(信号["epoch"]) 不是 "i64" 则
+    返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: epoch 必填且必须为严格 64 位整数"}
+  设 代次 为 转整数(信号["epoch"])
+  如果 map.has(信号, "incident_tokens") 等于 假 或 type.of(信号["incident_tokens"]) 不是 "list" 则
+    返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens 必填且必须为字符串列表（不可省略或为 null）"}
   可变 令牌们(列表<文本>) 为 []
-  如果 map.has(信号, "incident_tokens") 等于 真 且 type.of(信号["incident_tokens"]) 不是 "null" 则
-    如果 type.of(信号["incident_tokens"]) 不是 "list" 则
-      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens 必须为字符串列表"}
-    设 原令 为 信号["incident_tokens"]
-    如果 list.len(原令) 超过 256 则
-      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens 超过 256 条上限"}
-    可变 令序(整数) 为 0
-    当 令序 低于 list.len(原令) 时
-      设 项 为 原令[令序]
-      如果 type.of(项) 不是 "str" 则
-        返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens[" 拼上 转文本(令序) 拼上 "] 必须为字符串"}
-      设 洁项 为 str.trim(转文本(项))
-      如果 str.len(洁项) 低于 1 或 str.len(洁项) 超过 256 则
-        返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens[" 拼上 转文本(令序) 拼上 "] 长度越界 (1..=256)"}
-      把 令牌们 改为 list.concat(令牌们, [洁项])
-      把 令序 改为 令序 加上 1
+  设 原令 为 信号["incident_tokens"]
+  如果 list.len(原令) 超过 256 则
+    返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens 超过 256 条上限"}
+  可变 令序(整数) 为 0
+  当 令序 低于 list.len(原令) 时
+    设 项 为 原令[令序]
+    如果 type.of(项) 不是 "str" 则
+      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens[" 拼上 转文本(令序) 拼上 "] 必须为字符串"}
+    设 洁项 为 str.trim(转文本(项))
+    如果 str.len(洁项) 低于 1 或 str.len(洁项) 超过 256 则
+      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens[" 拼上 转文本(令序) 拼上 "] 长度越界 (1..=256)"}
+    向 令牌们 追加 洁项
+    把 令序 改为 令序 加上 1
   可变 理由(文本) 为 ""
-  如果 map.has(信号, "reason") 等于 真 且 type.of(信号["reason"]) 不是 "null" 则
+  如果 map.has(信号, "reason") 等于 真 则
     如果 type.of(信号["reason"]) 不是 "str" 则
-      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: reason 必须为字符串"}
+      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: reason 若提供必须为字符串（不可为 null 或非字符串）"}
     设 洁理 为 转文本(信号["reason"])
     如果 str.len(洁理) 超过 512 则
       返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: reason 超过 512 字符上限"}
@@ -241,10 +238,15 @@
   // 2) 同代 Phase 0 瞬态事故被清空后依然留痕拦截
   设 瞬态 为 裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": ["CRASH"]}, {"halted": 假, "epoch": 1, "incident_tokens": []}, 假)
   断言 瞬态["ok"] 等于 假 且 list.len(瞬态["new_incidents"]) 等于 1，说明 "Phase 0 瞬态事故清除后不可漏报"
-  // 3) 非法信号类型（非布尔 halted、未声明脏键、非整数 epoch）统一报 ADAPTER_CONTRACT_VIOLATION
-  设 坏停 为 裁决执行前信号门禁(空, {"halted": 1, "epoch": 1}, {"halted": 假, "epoch": 1}, 假)
-  设 脏键 为 裁决执行前信号门禁(空, {"halted": 假, "epoch": 1, "extra": 1}, {"halted": 假, "epoch": 1}, 假)
+  // 3) 非法信号类型（非布尔 halted、未声明脏键、缺 epoch、缺 incident_tokens、显式 null 字段）统一报 ADAPTER_CONTRACT_VIOLATION
+  设 坏停 为 裁决执行前信号门禁(空, {"halted": 1, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": []}, 假)
+  设 脏键 为 裁决执行前信号门禁(空, {"halted": 假, "epoch": 1, "incident_tokens": [], "extra": 1}, {"halted": 假, "epoch": 1, "incident_tokens": []}, 假)
+  设 缺代 为 校验运行信号({"halted": 假, "incident_tokens": []})
+  设 缺令 为 校验运行信号({"halted": 假, "epoch": 1})
+  设 空令 为 校验运行信号({"halted": 假, "epoch": 1, "incident_tokens": 空})
+  设 空理 为 校验运行信号({"halted": 假, "epoch": 1, "incident_tokens": [], "reason": 空})
   断言 坏停["error_code"] 等于 "ADAPTER_CONTRACT_VIOLATION" 且 脏键["error_code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "非法信号必须零执行拒收"
+  断言 缺代["code"] 等于 "ADAPTER_CONTRACT_VIOLATION" 且 缺令["code"] 等于 "ADAPTER_CONTRACT_VIOLATION" 且 空令["code"] 等于 "ADAPTER_CONTRACT_VIOLATION" 且 空理["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "缺失必填键或显式 null 必须拒收"
   // 4) 回原代无事件报 STATE_EPOCH_RESET
   设 回原 为 裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 2, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": []}, 假)
   断言 回原["error_code"] 等于 "STATE_EPOCH_RESET" 且 回原["epoch_changed"] 等于 真，说明 "1->2->1 回原代也必须检出状态重置"

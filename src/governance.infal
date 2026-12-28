@@ -100,17 +100,17 @@
     抛出 事务错
   返回 {"ok": 真, "id": 写果["lastInsertRowId"], "prev_hash": 前哈希, "entry_hash": 本哈希}
 
-// O(1) 审计账本头摘要查询（绝不随历史记录增长触发步数预算上限）
+// O(1) 单语句原子快照审计头摘要查询（消除并发写入期间双语句快照不一致，绝不触发步数预算上限）
 定义方法 查询治理审计摘要，只读，接收（），返回 字典<文本, 任意>
+  设 创世 为 "0000000000000000000000000000000000000000000000000000000000000000"
   尝试
-    设 计行 为 查数据("SELECT COUNT(*) AS cnt FROM governance_audit", [])
-    设 总数 为 转整数(净化(转文本(计行[0]["cnt"])))
-    如果 总数 等于 0 则
-      返回 {"ok": 真, "count": 0, "head_id": 0, "head_hash": "0000000000000000000000000000000000000000000000000000000000000000"}
-    设 末行 为 查数据("SELECT id, entry_hash FROM governance_audit ORDER BY id DESC LIMIT 1", [])
-    返回 {"ok": 真, "count": 总数, "head_id": 转整数(净化(转文本(末行[0]["id"]))), "head_hash": 净化(转文本(末行[0]["entry_hash"]))}
+    设 末行们 为 查数据("SELECT (SELECT COUNT(*) FROM governance_audit) AS cnt, id, entry_hash FROM governance_audit ORDER BY id DESC LIMIT 1", [])
+    如果 list.len(末行们) 等于 0 则
+      返回 {"ok": 真, "count": 0, "head_id": 0, "head_hash": 创世}
+    设 末行 为 末行们[0]
+    返回 {"ok": 真, "count": 转整数(净化(转文本(末行["cnt"]))), "head_id": 转整数(净化(转文本(末行["id"]))), "head_hash": 净化(转文本(末行["entry_hash"]))}
   捕获 _未建表
-    返回 {"ok": 真, "count": 0, "head_id": 0, "head_hash": "0000000000000000000000000000000000000000000000000000000000000000"}
+    返回 {"ok": 真, "count": 0, "head_id": 0, "head_hash": 创世}
 
 // 有界游标分页校验哈希链：单次最多校验 50 条（严格有界 O(1) 步数，支持任意百万级长链分页续验）
 定义方法 校验治理审计链，只读，接收（起始编号 为 整数 默认 0，页大小 为 整数 默认 50，期望前链入参 为 文本 默认 ""），返回 字典<文本, 任意>
@@ -126,9 +126,12 @@
   可变 总数(整数) 为 0
   可变 行们(列表<字典<文本, 任意>>) 为 []
   尝试
-    设 计行 为 查数据("SELECT COUNT(*) AS cnt FROM governance_audit", [])
-    把 总数 改为 转整数(净化(转文本(计行[0]["cnt"])))
-    把 行们 改为 查数据("SELECT id, ts_ms, action, verdict_json, prev_hash, entry_hash FROM governance_audit WHERE id > ? ORDER BY id ASC LIMIT ?", [起点, 页限 加上 1])
+    把 行们 改为 查数据("SELECT (SELECT COUNT(*) FROM governance_audit) AS cnt, id, ts_ms, action, verdict_json, prev_hash, entry_hash FROM governance_audit WHERE id > ? ORDER BY id ASC LIMIT ?", [起点, 页限 加上 1])
+    如果 list.len(行们) 超过 0 则
+      把 总数 改为 转整数(净化(转文本(行们[0]["cnt"])))
+    否则
+      设 计行 为 查数据("SELECT COUNT(*) AS cnt FROM governance_audit", [])
+      把 总数 改为 转整数(净化(转文本(计行[0]["cnt"])))
   捕获 _未建表
     返回 {"ok": 真, "code": "AUDIT_CHAIN_INTACT", "count": 0, "total_count": 0, "checked": 0, "has_more": 假, "next_after_id": 0, "next_prev_hash": 创世哈希, "head_hash": 创世哈希}
   可变 有下一页(布尔) 为 假

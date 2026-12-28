@@ -110,15 +110,15 @@
     返回 {"allowed": 假, "action": "REFUSE", "code": "PLANNER_REFUSED", "reason": "规划器显式拒绝该指令，零动作返回"}
   如果 动作 等于 "CLARIFY" 或 动作 等于 "CLARIFY_REQUIRED" 则
     返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "PLANNER_CLARIFY_REQUIRED", "reason": "指令存在歧义或信息不足，等待人类澄清（零动作）"}
-  如果 动作 等于 "HOLD_NO_OP" 则
-    返回 {"allowed": 真, "action": "HOLD_NO_OP", "code": "HOLD_NO_OP", "reason": "显式保持不动指令（零动作放行）"}
-  如果 动作 不是 "EXECUTE" 且 动作 不是 "REUSE" 且 动作 不是 "SYNTHESIZE" 且 动作 不是 "COMPOSE" 则
+  如果 动作 不是 "HOLD_NO_OP" 且 动作 不是 "EXECUTE" 且 动作 不是 "REUSE" 且 动作 不是 "SYNTHESIZE" 且 动作 不是 "COMPOSE" 则
     返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "INVALID_DECISION_PAYLOAD", "reason": "不支持的决策动作类型: " 拼上 动作}
   如果 动作 等于 "COMPOSE" 且 允许组合 等于 假 则
     返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "INVALID_DECISION_PAYLOAD", "reason": "子步骤不允许嵌套 COMPOSE"}
   设 实果 为 校验实体约束(载荷, 白名单果, 自指错误码)
   如果 实果["ok"] 等于 假 则
     返回 {"allowed": 假, "action": 实果["action"], "code": 实果["code"], "reason": 实果["reason"]}
+  如果 动作 等于 "HOLD_NO_OP" 则
+    返回 {"allowed": 真, "action": "HOLD_NO_OP", "code": "HOLD_NO_OP", "reason": "显式保持不动指令（已通过实体约束校验，零动作放行）"}
   返回 {"allowed": 真, "action": 动作, "code": "ALLOW_" 拼上 动作, "reason": "DECISION_VERIFIED"}
 
 // 2. 完整结构化决策门禁入口（支持原子预审 COMPOSE 外层实体 + 全部 1..=64 子步骤）
