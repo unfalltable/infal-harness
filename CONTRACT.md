@@ -47,7 +47,8 @@ Any input violating these contracts returns a structured rejection object (`ADAP
 ### 2.3 Audit Ledger Contract (`src/governance.infal`, `src/server.infal`)
 - All audit appends run inside an atomic SQLite `BEGIN IMMEDIATE` write transaction (`开启事务`/`提交事务`/`回滚事务`) to prevent concurrent chain forks.
 - `audit_summary` provides an $O(1)$ single-statement read snapshot of `{count, head_id, head_hash}`.
-- `verify_audit_chain(after_id=0, limit=50, expected_prev_hash="")` enforces bounded cursor pagination (`limit <= 50`) so chains of arbitrary length verify without hitting per-request VM step budgets.
+- `verify_audit_chain(after_id=0, limit=50, expected_prev_hash="", max_id=0)` enforces bounded cursor pagination (`limit <= 50`) so chains of arbitrary length verify without hitting per-request VM step budgets. For concurrent readers requiring cross-page snapshot consistency while writers are active, pin `max_id = audit_summary.head_id`; without `max_id`, each HTTP page is an independent read transaction whose total count reflects live writes.
+- Note on `audit_skill` (`src/skill_vault.infal`): regex-based anti-hardcoding detection is a static linter catching common hardcoded node/entity literal patterns (declarations, typed variables, assignments, map keys, and prefixed ID literals); it is not a complete AST/semantic proof and should be paired with runtime entity-whitelist checks in `decision_gate.infal`.
 
 ## 3. Four-Layer Responsibility & Contract-Based QA Boundary
 

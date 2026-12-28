@@ -48,8 +48,8 @@
 定义方法 audit_summary，公开，只读，接收（），返回 字典<文本, 任意>
   返回 治理核.查询治理审计摘要()
 
-定义方法 verify_audit_chain，公开，只读，接收（after_id 为 整数 默认 0，limit 为 整数 默认 50，expected_prev_hash 为 文本 默认 ""），返回 字典<文本, 任意>
-  返回 治理核.校验治理审计链(净化(after_id), 净化(limit), 净化(expected_prev_hash))
+定义方法 verify_audit_chain，公开，只读，接收（after_id 为 整数 默认 0，limit 为 整数 默认 50，expected_prev_hash 为 文本 默认 ""，max_id 为 整数 默认 0），返回 字典<文本, 任意>
+  返回 治理核.校验治理审计链(净化(after_id), 净化(limit), 净化(expected_prev_hash), 净化(max_id))
 
 定义方法 record_turn，公开，接收（utterance 为 文本，skill_id 为 文本，ok 为 布尔，blocked 为 布尔，summary 为 文本 默认 ""，max_turns 为 整数 默认 12），返回 字典<文本, 任意>
   返回 记忆库.记录工作轮次(净化(utterance), 净化(skill_id), 净化(ok), 净化(blocked), 净化(summary), 净化(max_turns))

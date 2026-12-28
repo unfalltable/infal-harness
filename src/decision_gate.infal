@@ -62,6 +62,10 @@
       返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "ADAPTER_CONTRACT_VIOLATION", "reason": "ADAPTER_CONTRACT_VIOLATION: requires_target 必须为布尔值"}
     如果 载荷["requires_target"] 等于 真 则
       把 需目标 改为 真
+  设 有目的键 为 map.has(载荷, "destination_entity_id") 且 type.of(载荷["destination_entity_id"]) 不是 "null"
+  // 契约优先序：只要声明 requires_target=true 或提供了 destination_entity_id，必须先核验实体白名单存在性
+  如果 (需目标 等于 真 或 有目的键 等于 真) 且 白名单果["has_whitelist"] 等于 假 则
+    返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "ENTITY_WHITELIST_REQUIRED", "reason": "规划决策声明 requires_target=true 或指定 destination_entity_id 但未提供实体白名单 valid_entity_ids，已零动作拦截"}
   可变 目标规范(文本) 为 ""
   如果 map.has(载荷, "target_id") 等于 真 且 type.of(载荷["target_id"]) 不是 "null" 则
     设 目标验 为 校验短标识文本(载荷["target_id"], 128)
@@ -71,21 +75,17 @@
   如果 需目标 等于 真 则
     如果 str.len(目标规范) 等于 0 则
       返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "TARGET_ENTITY_NOT_FOUND", "reason": "规划决策声明 requires_target=true 但缺少合法 target_id，已零动作拦截"}
-    如果 白名单果["has_whitelist"] 等于 假 则
-      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "ENTITY_WHITELIST_REQUIRED", "reason": "规划决策声明 requires_target=true 但未提供实体白名单 valid_entity_ids，已零动作拦截"}
     如果 list.contains(白名单果["ids"], 目标规范) 等于 假 则
       返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "TARGET_ENTITY_NOT_FOUND", "reason": "目标实体 '" 拼上 目标规范 拼上 "' 不在当前世界白名单中，已零动作拦截"}
   否则 如果 str.len(目标规范) 超过 0 且 白名单果["has_whitelist"] 等于 真 则
     如果 list.contains(白名单果["ids"], 目标规范) 等于 假 则
       返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "TARGET_ENTITY_NOT_FOUND", "reason": "目标实体 '" 拼上 目标规范 拼上 "' 不在当前世界白名单中，已零动作拦截"}
   可变 目的规范(文本) 为 ""
-  如果 map.has(载荷, "destination_entity_id") 等于 真 且 type.of(载荷["destination_entity_id"]) 不是 "null" 则
+  如果 有目的键 等于 真 则
     设 目的验 为 校验短标识文本(载荷["destination_entity_id"], 128)
     如果 目的验["ok"] 等于 假 则
       返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "ADAPTER_CONTRACT_VIOLATION", "reason": "ADAPTER_CONTRACT_VIOLATION: destination_entity_id 必须为非空短字符串"}
     把 目的规范 改为 str.lower(转文本(目的验["val"]))
-    如果 白名单果["has_whitelist"] 等于 假 则
-      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "ENTITY_WHITELIST_REQUIRED", "reason": "指定 destination_entity_id 时必须提供实体白名单 valid_entity_ids，已零动作拦截"}
     如果 list.contains(白名单果["ids"], 目的规范) 等于 假 则
       返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "DESTINATION_ENTITY_NOT_FOUND", "reason": "目的地实体 '" 拼上 目的规范 拼上 "' 不在当前世界白名单中，已零动作拦截"}
     如果 str.len(目标规范) 超过 0 且 目标规范 等于 目的规范 则

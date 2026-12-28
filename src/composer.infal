@@ -65,6 +65,30 @@
         "new_incidents": 信号判["new_incidents"],
         "epoch_changed": 信号判["epoch_changed"]
       }
+  否则 如果 type.of(基线信号) 不是 "null" 则
+    设 基验 为 信号守卫.校验运行信号(基线信号)
+    如果 基验["ok"] 等于 假 则
+      返回 {
+        "allow_exec": 假,
+        "hold_no_op": 假,
+        "blocked": 真,
+        "runtime_estop_triggered": 真,
+        "error_code": 基验["code"],
+        "error": 基验["error"],
+        "new_incidents": [],
+        "epoch_changed": 假
+      }
+    如果 基验["halted"] 等于 真 则
+      返回 {
+        "allow_exec": 假,
+        "hold_no_op": 假,
+        "blocked": 真,
+        "runtime_estop_triggered": 真,
+        "error_code": "ABORT_ESTOP_ACTIVE",
+        "error": "ABORT_ESTOP_ACTIVE: 基线运行信号已处于急停或停机态 (" 拼上 转文本(基验["reason"]) 拼上 ")",
+        "new_incidents": [],
+        "epoch_changed": 假
+      }
   如果 是否保静步 等于 真 则
     返回 {"allow_exec": 假, "hold_no_op": 真, "blocked": 假, "runtime_estop_triggered": 假, "error_code": "HOLD_NO_OP", "error": ""}
   返回 {"allow_exec": 真, "hold_no_op": 假, "blocked": 假, "runtime_estop_triggered": 假, "error_code": "", "error": ""}
