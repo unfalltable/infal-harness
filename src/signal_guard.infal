@@ -1,0 +1,242 @@
+// infal-harness v0.3.0 — 纯 Infal 运行信号与多集/跨代连续性守卫模块（零 Python、强类型 64 位整数）
+模块：运行信号与连续性守卫
+底线：禁止整数溢出
+底线：最大步数 600000
+底线：最大本地操作 200000
+
+导出 校验运行信号, 计算多集新增令牌, 合并多集令牌, 裁决执行前信号门禁, 裁决执行后信号门禁
+
+// 1. 严格 RuntimeSignal 入口契约校验：halted(bool)、epoch(i64)、incident_tokens(<=256条短文本)、reason(<=512文本)
+定义方法 校验运行信号，纯函数，关键规则，接收（信号 为 任意），返回 字典<文本, 任意>
+  如果 type.of(信号) 不是 "map" 则
+    返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: RuntimeSignal 必须为字典 (type=" 拼上 type.of(信号) 拼上 ")"}
+  设 键们 为 map.keys(信号)
+  可变 键序(整数) 为 0
+  当 键序 低于 list.len(键们) 时
+    设 键 为 转文本(键们[键序])
+    如果 键 不是 "halted" 且 键 不是 "epoch" 且 键 不是 "incident_tokens" 且 键 不是 "reason" 则
+      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: RuntimeSignal 含未声明字段 '" 拼上 键 拼上 "'"}
+    把 键序 改为 键序 加上 1
+  如果 map.has(信号, "halted") 等于 假 或 type.of(信号["halted"]) 不是 "bool" 则
+    返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: halted 必须为严格布尔值"}
+  可变 代次(整数) 为 0
+  如果 map.has(信号, "epoch") 等于 真 则
+    如果 type.of(信号["epoch"]) 不是 "i64" 则
+      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: epoch 必须为严格 64 位整数 (type=" 拼上 type.of(信号["epoch"]) 拼上 ")"}
+    把 代次 改为 转整数(信号["epoch"])
+  可变 令牌们(列表<文本>) 为 []
+  如果 map.has(信号, "incident_tokens") 等于 真 且 type.of(信号["incident_tokens"]) 不是 "null" 则
+    如果 type.of(信号["incident_tokens"]) 不是 "list" 则
+      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens 必须为字符串列表"}
+    设 原令 为 信号["incident_tokens"]
+    如果 list.len(原令) 超过 256 则
+      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens 超过 256 条上限"}
+    可变 令序(整数) 为 0
+    当 令序 低于 list.len(原令) 时
+      设 项 为 原令[令序]
+      如果 type.of(项) 不是 "str" 则
+        返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens[" 拼上 转文本(令序) 拼上 "] 必须为字符串"}
+      设 洁项 为 str.trim(转文本(项))
+      如果 str.len(洁项) 低于 1 或 str.len(洁项) 超过 256 则
+        返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: incident_tokens[" 拼上 转文本(令序) 拼上 "] 长度越界 (1..=256)"}
+      把 令牌们 改为 list.concat(令牌们, [洁项])
+      把 令序 改为 令序 加上 1
+  可变 理由(文本) 为 ""
+  如果 map.has(信号, "reason") 等于 真 且 type.of(信号["reason"]) 不是 "null" 则
+    如果 type.of(信号["reason"]) 不是 "str" 则
+      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: reason 必须为字符串"}
+    设 洁理 为 转文本(信号["reason"])
+    如果 str.len(洁理) 超过 512 则
+      返回 {"ok": 假, "code": "ADAPTER_CONTRACT_VIOLATION", "error": "ADAPTER_CONTRACT_VIOLATION: reason 超过 512 字符上限"}
+    把 理由 改为 洁理
+  返回 {"ok": 真, "halted": 信号["halted"], "epoch": 代次, "incident_tokens": 令牌们, "reason": 理由}
+
+// 内部辅助：统计令牌在列表中的精确出现次数
+定义方法 统计出现次数，纯函数，接收（列表值 为 列表<文本>，目标 为 文本），返回 整数
+  可变 计数(整数) 为 0
+  可变 序(整数) 为 0
+  当 序 低于 list.len(列表值) 时
+    如果 列表值[序] 等于 目标 则
+      把 计数 改为 计数 加上 1
+    把 序 改为 序 加上 1
+  返回 计数
+
+// 2. 多集精准差分（Counter(新) - Counter(旧)）：完整保留重复事故条数
+定义方法 计算多集新增令牌，纯函数，关键规则，接收（旧令牌 为 列表<文本>，新令牌 为 列表<文本>），返回 列表<文本>
+  设 去重键 为 list.unique(新令牌)
+  可变 结果(列表<文本>) 为 []
+  可变 序(整数) 为 0
+  当 序 低于 list.len(去重键) 时
+    设 键 为 去重键[序]
+    设 新次 为 统计出现次数(新令牌, 键)
+    设 旧次 为 统计出现次数(旧令牌, 键)
+    设 差次 为 新次 减去 旧次
+    可变 步(整数) 为 0
+    当 步 低于 差次 时
+      把 结果 改为 list.concat(结果, [键])
+      把 步 改为 步 加上 1
+    把 序 改为 序 加上 1
+  返回 结果
+
+// 3. 同代多集合并（每个令牌取 max(countA, countB)）：避免同代持续上报重复记账，同时保留 Phase-0 瞬态事故
+定义方法 合并多集令牌，纯函数，关键规则，接收（甲令牌 为 列表<文本>，乙令牌 为 列表<文本>），返回 列表<文本>
+  设 全部键 为 list.unique(list.concat(甲令牌, 乙令牌))
+  可变 结果(列表<文本>) 为 []
+  可变 序(整数) 为 0
+  当 序 低于 list.len(全部键) 时
+    设 键 为 全部键[序]
+    设 甲次 为 统计出现次数(甲令牌, 键)
+    设 乙次 为 统计出现次数(乙令牌, 键)
+    可变 较大(整数) 为 甲次
+    如果 乙次 超过 较大 则
+      把 较大 改为 乙次
+    可变 步(整数) 为 0
+    当 步 低于 较大 时
+      把 结果 改为 list.concat(结果, [键])
+      把 步 改为 步 加上 1
+    把 序 改为 序 加上 1
+  返回 结果
+
+// 4. 执行前基线连续性门禁（baseline -> Phase 0 -> live_pre）：
+//    - 任一信号违约 -> ADAPTER_CONTRACT_VIOLATION
+//    - 任一阶段 halted 或已取消 -> ABORT_ESTOP_ACTIVE（完整保留并发事故与换代记录）
+//    - 跨代次同名事件独立累加计数（1+1=2, 2+1=3, 2+2=4），同代瞬态事故清零后依然留痕
+//    - 纯换代无事件 -> STATE_EPOCH_RESET
+定义方法 裁决执行前信号门禁，纯函数，关键规则，接收（基线信号 为 任意，阶段零信号 为 任意，实时信号 为 任意，已取消 为 布尔，事故错误码 为 文本 默认 "CRITICAL_INCIDENT_DETECTED"），返回 字典<文本, 任意>
+  设 有基线 为 type.of(基线信号) 不是 "null"
+  可变 基验(字典<文本, 任意>) 为 {"ok": 真, "halted": 假, "epoch": 0, "incident_tokens": []}
+  如果 有基线 等于 真 则
+    把 基验 改为 校验运行信号(基线信号)
+    如果 基验["ok"] 等于 假 则
+      返回 {"ok": 假, "blocked": 真, "runtime_estop_triggered": 真, "error_code": "ADAPTER_CONTRACT_VIOLATION", "error": 基验["error"], "new_incidents": [], "epoch_changed": 假}
+  设 零验 为 校验运行信号(阶段零信号)
+  如果 零验["ok"] 等于 假 则
+    返回 {"ok": 假, "blocked": 真, "runtime_estop_triggered": 真, "error_code": "ADAPTER_CONTRACT_VIOLATION", "error": 零验["error"], "new_incidents": [], "epoch_changed": 假}
+  设 实验 为 校验运行信号(实时信号)
+  如果 实验["ok"] 等于 假 则
+    返回 {"ok": 假, "blocked": 真, "runtime_estop_triggered": 真, "error_code": "ADAPTER_CONTRACT_VIOLATION", "error": 实验["error"], "new_incidents": [], "epoch_changed": 假}
+
+  可变 换代(布尔) 为 假
+  可变 新增事件(列表<文本>) 为 []
+  如果 有基线 等于 真 则
+    设 零换基 为 零验["epoch"] 不是 基验["epoch"]
+    设 实换基 为 实验["epoch"] 不是 基验["epoch"]
+    设 实换零 为 实验["epoch"] 不是 零验["epoch"]
+    把 换代 改为 零换基 或 实换基 或 实换零
+    可变 零新增(列表<文本>) 为 []
+    如果 零换基 等于 真 则
+      把 零新增 改为 零验["incident_tokens"]
+    否则
+      把 零新增 改为 计算多集新增令牌(基验["incident_tokens"], 零验["incident_tokens"])
+    如果 实换零 等于 真 则
+      // Phase 0 -> Phase 2 之间发生换代：新代次中的所有事件与旧代次新增事件属独立发生，按多集直接拼接计数
+      把 新增事件 改为 list.concat(零新增, 实验["incident_tokens"])
+    否则 如果 实换基 等于 真 则
+      把 新增事件 改为 合并多集令牌(零新增, 实验["incident_tokens"])
+    否则
+      设 相对基 为 计算多集新增令牌(基验["incident_tokens"], 实验["incident_tokens"])
+      设 相对零 为 计算多集新增令牌(零验["incident_tokens"], 实验["incident_tokens"])
+      把 新增事件 改为 合并多集令牌(零新增, 合并多集令牌(相对基, 相对零))
+  否则
+    设 实换零无基 为 实验["epoch"] 不是 零验["epoch"]
+    把 换代 改为 实换零无基
+    如果 实换零无基 等于 真 则
+      把 新增事件 改为 实验["incident_tokens"]
+    否则
+      把 新增事件 改为 计算多集新增令牌(零验["incident_tokens"], 实验["incident_tokens"])
+
+  设 任停机 为 已取消 或 (有基线 且 基验["halted"] 等于 真) 或 (零验["halted"] 等于 真) 或 (实验["halted"] 等于 真)
+  如果 任停机 等于 真 则
+    返回 {
+      "ok": 假,
+      "blocked": 真,
+      "runtime_estop_triggered": 真,
+      "error_code": "ABORT_ESTOP_ACTIVE",
+      "error": "ABORT_ESTOP_ACTIVE: 执行前检测到急停锁存、硬件离线或抢占取消，已零动作中止",
+      "new_incidents": 新增事件,
+      "epoch_changed": 换代
+    }
+  如果 list.len(新增事件) 超过 0 则
+    返回 {
+      "ok": 假,
+      "blocked": 真,
+      "runtime_estop_triggered": 真,
+      "error_code": 事故错误码,
+      "error": 事故错误码 拼上 ": 执行前基线连续性核验检测到新增严重异常 (" 拼上 str.join(list.unique(新增事件), " | ") 拼上 ")",
+      "new_incidents": 新增事件,
+      "epoch_changed": 换代
+    }
+  如果 换代 等于 真 则
+    返回 {
+      "ok": 假,
+      "blocked": 真,
+      "runtime_estop_triggered": 真,
+      "error_code": "STATE_EPOCH_RESET",
+      "error": "STATE_EPOCH_RESET: 执行前检测到目标系统状态代次重置，已零动作中止",
+      "new_incidents": [],
+      "epoch_changed": 真
+    }
+  返回 {"ok": 真, "blocked": 假, "runtime_estop_triggered": 假, "error_code": "", "error": "", "new_incidents": [], "epoch_changed": 假}
+
+// 5. 执行后闭环信号核验（pre -> post）：捕获执行期间停机、新增事故与状态代次重置，杜绝虚假报成功
+定义方法 裁决执行后信号门禁，纯函数，关键规则，接收（前信号 为 任意，后信号 为 任意，已取消 为 布尔，事故错误码 为 文本 默认 "CRITICAL_INCIDENT_DETECTED"），返回 字典<文本, 任意>
+  设 前验 为 校验运行信号(前信号)
+  如果 前验["ok"] 等于 假 则
+    返回 {"ok": 假, "blocked": 真, "runtime_estop_triggered": 真, "error_code": "ADAPTER_CONTRACT_VIOLATION", "error": 前验["error"], "new_incidents": [], "epoch_changed": 假}
+  设 后验 为 校验运行信号(后信号)
+  如果 后验["ok"] 等于 假 则
+    返回 {"ok": 假, "blocked": 真, "runtime_estop_triggered": 真, "error_code": "ADAPTER_CONTRACT_VIOLATION", "error": 后验["error"], "new_incidents": [], "epoch_changed": 假}
+  设 换代 为 后验["epoch"] 不是 前验["epoch"]
+  可变 新增事件(列表<文本>) 为 []
+  如果 换代 等于 真 则
+    把 新增事件 改为 后验["incident_tokens"]
+  否则
+    把 新增事件 改为 计算多集新增令牌(前验["incident_tokens"], 后验["incident_tokens"])
+  如果 已取消 等于 真 或 后验["halted"] 等于 真 则
+    返回 {
+      "ok": 假,
+      "blocked": 真,
+      "runtime_estop_triggered": 真,
+      "error_code": "ABORT_ESTOP_ACTIVE",
+      "error": "ABORT_ESTOP_ACTIVE: 执行期间检测到急停或抢占取消，拒绝虚假上报成功",
+      "new_incidents": 新增事件,
+      "epoch_changed": 换代
+    }
+  如果 list.len(新增事件) 超过 0 则
+    返回 {
+      "ok": 假,
+      "blocked": 真,
+      "runtime_estop_triggered": 真,
+      "error_code": 事故错误码,
+      "error": 事故错误码 拼上 ": 闭环核验检测到执行期新增异常 (" 拼上 str.join(list.unique(新增事件), " | ") 拼上 ")",
+      "new_incidents": 新增事件,
+      "epoch_changed": 换代
+    }
+  如果 换代 等于 真 则
+    返回 {
+      "ok": 假,
+      "blocked": 真,
+      "runtime_estop_triggered": 真,
+      "error_code": "STATE_EPOCH_RESET",
+      "error": "STATE_EPOCH_RESET: 执行期间发生设备重置，拒绝虚假上报成功",
+      "new_incidents": [],
+      "epoch_changed": 真
+    }
+  返回 {"ok": 真, "blocked": 假, "runtime_estop_triggered": 假, "error_code": "", "error": "", "new_incidents": [], "epoch_changed": 假}
+
+测试 校验跨代同名多集计数与瞬态事故与非法信号拦截
+  // 1) 跨代 2+1 必须保留全部 3 条同名令牌，2+2 保留 4 条
+  设 跨21 为 裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 2, "incident_tokens": ["A", "A"]}, {"halted": 假, "epoch": 3, "incident_tokens": ["A"]}, 假)
+  断言 跨21["ok"] 等于 假 且 跨21["error_code"] 等于 "CRITICAL_INCIDENT_DETECTED" 且 list.len(跨21["new_incidents"]) 等于 3 且 跨21["epoch_changed"] 等于 真，说明 "跨代 2+1 必须精确保留 3 条"
+  设 跨22 为 裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 2, "incident_tokens": ["A", "A"]}, {"halted": 假, "epoch": 3, "incident_tokens": ["A", "A"]}, 假)
+  断言 list.len(跨22["new_incidents"]) 等于 4，说明 "跨代 2+2 必须精确保留 4 条"
+  // 2) 同代 Phase 0 瞬态事故被清空后依然留痕拦截
+  设 瞬态 为 裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": ["CRASH"]}, {"halted": 假, "epoch": 1, "incident_tokens": []}, 假)
+  断言 瞬态["ok"] 等于 假 且 list.len(瞬态["new_incidents"]) 等于 1，说明 "Phase 0 瞬态事故清除后不可漏报"
+  // 3) 非法信号类型（非布尔 halted、未声明脏键、非整数 epoch）统一报 ADAPTER_CONTRACT_VIOLATION
+  设 坏停 为 裁决执行前信号门禁(空, {"halted": 1, "epoch": 1}, {"halted": 假, "epoch": 1}, 假)
+  设 脏键 为 裁决执行前信号门禁(空, {"halted": 假, "epoch": 1, "extra": 1}, {"halted": 假, "epoch": 1}, 假)
+  断言 坏停["error_code"] 等于 "ADAPTER_CONTRACT_VIOLATION" 且 脏键["error_code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "非法信号必须零执行拒收"
+  // 4) 回原代无事件报 STATE_EPOCH_RESET
+  设 回原 为 裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 2, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": []}, 假)
+  断言 回原["error_code"] 等于 "STATE_EPOCH_RESET" 且 回原["epoch_changed"] 等于 真，说明 "1->2->1 回原代也必须检出状态重置"

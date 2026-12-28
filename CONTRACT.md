@@ -1,52 +1,52 @@
-# Infal Harness v0.2.0 — Runtime Responsibility Boundary & Strict Adapter Contract
+# Infal Harness v0.3.0 — Pure-Infal Runtime Responsibility Boundary & Strict Contract
 
-`infal-harness` is a **zero-dependency verifiable runtime and AI-agent execution harness** built on top of the Infal compiler, Ed25519 signature verifier, and 943-LOC independent MIT TCB.
+`infal-harness` (`v0.3.0`) is a **100% pure Full-Sentence CNL (`.infal`) runtime harness** (zero Python, zero Node.js, zero third-party dependencies) compiled to Proof-Carrying Bytecode and executed directly on the pure-Rust `infal` / `infal serve` runtime.
 
 ## 1. What `infal-harness` Owns (Guaranteed Invariants)
 
-1. **Verifiable Infal Execution & Signed Skill Vault (`core.py`, `distillation.py`)**:
-   - Mandatory 4-stage compilation gate (`infal clarify` -> `infal check` -> `infal test` -> `infal sign` + `infal verify --tcb-audit`).
-   - Fail-closed tamper detection (`VAULT_TAMPER_DETECTED`), anti-hardcoding static audit, ephemeral one-shot cleanup, and crash rollback.
-2. **Self-Hosted `.infal` Governance Kernel & Tamper-Evident Audit (`governance.py`)**:
-   - Separation-of-powers adjudication (constitution upgrades, retry ceiling) executed inside an Ed25519 + TCB-verified `.infal` kernel with a SHA-256 hash-chained SQLite audit log.
-3. **Bounded Agent Memory & Multi-Step Atomic Composition (`core.py`, `composer.py`)**:
-   - Four-tier bounded SQLite memory keeping cloud/local LLM prompt context strictly $O(1)$.
-   - Top-K BM25 / optional embedding RRF skill recall, GC, and atomic multi-step `PlanComposer` with per-step dynamic re-sensing.
-4. **Thin, Strictly-Typed Runtime Guard & Structured Decision Gate (`guards.py`, `decision_gate.py`)**:
-   - Real-time process preemption (`ExecutionCancelToken`), pluggable pre-interlocks and closed-loop post-verifiers, governance-bounded retry, and fail-closed validation of `RuntimeSignal` and structured planner decisions.
+1. **Structured Decision Gate (`src/decision_gate.infal`)**:
+   - Fail-closed validation of structured planner decisions (`EXECUTE | REUSE | SYNTHESIZE | COMPOSE | CLARIFY | HOLD_NO_OP | REFUSE | ESTOP`).
+   - Unconditional rejection of missing `decision`, `implicit_fallback: true`, missing/non-string entity whitelists when `requires_target: true` or `destination_entity_id` is set, case-insensitive self-target conflicts, and invalid outer/inner `COMPOSE` payloads — always returning structured rejection maps with zero unhandled exceptions.
+2. **Strict `RuntimeSignal` & Cross-Epoch Continuity Guard (`src/signal_guard.infal`)**:
+   - Enforces strict types and bounds on `halted`, `epoch`, `incident_tokens`, and `reason`.
+   - Tracks distinct incident occurrences via **multiset counting** (`计数`), preserving duplicate occurrences, Phase-0 transient incidents (`baseline -> phase0 -> live`), and cross-epoch identical-name incident continuity (`epoch` change invalidates prior baseline counts).
+3. **Atomic Multi-Step Plan Pre-Validation & Pre-Execution Cancel Gate (`src/composer.infal`)**:
+   - Validates all steps atomically before Step 1 executes.
+   - Provides a final pre-execution gate (`核验步前执行门禁`) checking generation mismatch, cancellation flag, and live `RuntimeSignal` immediately before invoking any step executor.
+4. **Self-Hosted Governance Kernel & SHA-256 Hash-Chained Audit (`src/governance.infal`)**:
+   - Separation of powers (`human_signed` + `verified` required for constitution upgrades; execution AI cannot self-approve).
+   - Hard retry ceiling (`<= 3`, `0` during E-stop), skill distillation admission (`12/12` TCB required), and autonomous promotion thresholds.
+   - Tamper-evident SQLite SHA-256 hash-chained audit ledger (`追加治理审计` / `校验治理审计链` with `crypto.constant_time_eq`).
+5. **4-Tier Bounded SQLite WAL Memory (`src/memory_store.infal`)**:
+   - Tier-0 live world state (`store.set`/`store.get`), Tier-1 bounded sliding-window working turns, Tier-2 upserted semantic facts, and Tier-3 isolated cold episode archive never dumped raw into planning prompts.
+6. **Domain-Neutral Anti-Hardcoding Auditor & Signed Skill Vault (`src/skill_vault.infal`)**:
+   - Static audit rejecting unparameterized reusable skills and hardcoded generic entity literals, plus caller-supplied pluggable regex patterns.
+   - SHA-256 source/bytecode tamper checks, constitution-upgrade cascade invalidation, and deterministic lexical + CJK bigram Top-K recall.
+7. **Native Microservice Surface (`src/server.infal`)**:
+   - Zero-Python / zero-Node Tokio HTTP microservice (`infal serve src/server.infal`) with explicit `净化(...)` boundary sanitization and CFG-verified `只读` read endpoints.
 
-## 2. Strict Adapter & Decision Contracts (Fail-Closed at the Entry Gate)
+## 2. Strict Input Contracts (Fail-Closed at Entry)
 
-`infal-harness` does **not** sanitize arbitrary nested Python object graphs, resolve memory cycles, sort unbounded bigints, or run natural-language heuristics on behalf of upper-layer applications. Any input violating these contracts is rejected immediately with `ADAPTER_CONTRACT_VIOLATION` and **zero execution**:
+Any input violating these contracts returns a structured rejection object (`ADAPTER_CONTRACT_VIOLATION` / `INVALID_DECISION_PAYLOAD` / `ENTITY_WHITELIST_REQUIRED`) with **zero execution**:
 
-### 2.1 `RuntimeSignal` Contract (`guards.py`)
-Adapters supplying live world/device state to `ExecutionGuardPipeline` or `PlanComposer` MUST provide a `RuntimeSignal` (or a flat `dict` containing only these keys):
-
+### 2.1 `RuntimeSignal` Contract (`src/signal_guard.infal`)
 | Field | Required Type & Bounds | On Violation |
 |---|---|---|
-| `halted` | Strict `bool` (no `int`/`str`) | `ADAPTER_CONTRACT_VIOLATION` (0 execution) |
-| `epoch` | Strict 64-bit `int` (`[-2^63, 2^63 - 1]`, not `bool`) | `ADAPTER_CONTRACT_VIOLATION` (0 execution) |
-| `incident_tokens` | `list[str]` / `tuple[str, ...]`, max 256 items, each non-empty `str` (`<= 256` chars) | `ADAPTER_CONTRACT_VIOLATION` (0 execution) |
-| `reason` | Optional `str` (`<= 512` chars) | `ADAPTER_CONTRACT_VIOLATION` (0 execution) |
+| `halted` | Strict `bool` | `ADAPTER_CONTRACT_VIOLATION` |
+| `epoch` | Strict `int` | `ADAPTER_CONTRACT_VIOLATION` |
+| `incident_tokens` | `list<string>`, max `256` items, each non-empty `<= 256` chars | `ADAPTER_CONTRACT_VIOLATION` |
+| `reason` | Optional `string` (`<= 512` chars) | `ADAPTER_CONTRACT_VIOLATION` |
+| Unknown keys | Forbidden | `ADAPTER_CONTRACT_VIOLATION` |
 
-- Every distinct incident occurrence is tracked via **multiset counting** (`Counter`), preserving duplicate occurrences and Phase-0 transient incidents observed against `baseline_signal`.
-- Any epoch change (`epoch_after != epoch_before`) invalidates prior baselines and reports all tokens in the new epoch (or `STATE_EPOCH_RESET` if empty).
-
-### 2.2 `DecisionGate` Contract (`decision_gate.py`)
-Planners (Cloud/Local LLMs or upper-layer orchestrators) MUST pass structured decision payloads (`dict`):
-- `decision` (required, no implicit default): `"EXECUTE" | "REUSE" | "SYNTHESIZE" | "COMPOSE" | "CLARIFY" | "HOLD_NO_OP" | "REFUSE" | "ESTOP"`. Omitting `decision` is rejected with `INVALID_DECISION_PAYLOAD`.
+### 2.2 `DecisionGate` Contract (`src/decision_gate.infal`)
+- `decision` is strictly required (no implicit default).
 - `implicit_fallback: true` is unconditionally rejected (`IMPLICIT_FALLBACK_FORBIDDEN`).
-- When `requires_target: true`, both `target_id` (strict non-empty `str`) AND `valid_entity_ids` MUST be supplied (`ENTITY_WHITELIST_REQUIRED` if omitted; `ADAPTER_CONTRACT_VIOLATION` if any whitelist item is non-string; `TARGET_ENTITY_NOT_FOUND` if absent).
-- When `destination_entity_id` is provided, `valid_entity_ids` MUST be supplied, the destination MUST exist in `valid_entity_ids`, and it MUST be distinct from `target_id` (`SELF_TARGET_CONFLICT`).
-- Top-level `COMPOSE` payloads are validated for both outer entity fields (`requires_target`, `target_id`, `destination_entity_id`) and every inner step atomically before Step 1 runs.
-
-### 2.3 Front-Door Signed-Skill Execution Contract (`core.py`, `guards.py`)
-- All external state-mutating / actuator operations MUST execute through `ExecutionGuardPipeline.execute_signed_skill(...)` (or `InfalKernelBridge.run_verified_skill(...)`), which enforces Ed25519 + 12/12 MIT TCB verification and pre-launch SHA-256 TOCTOU re-checking before spawning `infal run`.
-- `pre_interlock` callbacks registered on `ExecutionGuardPipeline` MUST be strictly **read-only** checks; issuing raw host-language HTTP/serial actuator writes inside `pre_interlock`, `before_retry`, or host glue code violates the single-front-door constitution boundary.
+- When `requires_target: true` or `destination_entity_id` is provided, `valid_entity_ids` MUST be a list of non-empty strings (`<= 128` chars each); otherwise `ENTITY_WHITELIST_REQUIRED` or `ADAPTER_CONTRACT_VIOLATION`.
+- Top-level `COMPOSE` validates both outer entity constraints and every inner step atomically before execution.
 
 ## 3. Explicit Non-Goals (Upper-Layer Application & Adapter Responsibilities)
 
-`infal-harness` intentionally excludes and delegates to the caller / domain adapter:
-- **Offline natural-language regex parsing** (negation, conditionals, pronoun resolution, alias disambiguation) — owned by the Cloud/Local LLM or an application-specific frontend.
-- **Raw hardware/sensor telemetry parsing & physical/domain verification** (coordinate rounding, gripper hold booleans, sensor noise compensation, duplicate raw object records) — owned by the domain adapter before producing `RuntimeSignal` and inside caller-registered `post_verifier` hooks.
-- **Arbitrary unstructured Python object diffing** (cyclic memory graphs, deeply nested untyped dicts, >64-bit integers) — adapters must normalize domain events into flat string `incident_tokens` before crossing the harness boundary.
+`infal-harness` intentionally excludes and delegates to upper-layer applications:
+- **Domain-specific safety rules** (3D robot fences, financial ledgers, industry tolerances) — owned by each application's `.infal` constitution or Studio pack.
+- **Natural-language parsing & intent disambiguation** (negations, conditionals, domain aliases) — owned by the Cloud/Local LLM or application intent gate.
+- **Hardware telemetry decoding & actuator execution** (device HTTP/CAN/serial framing, sensor rounding, physical post-verification) — owned by domain suites and adapters.

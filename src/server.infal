@@ -1,0 +1,64 @@
+// infal-harness v0.3.0 — 纯 Infal 常驻运行时微服务（`infal serve src/server.infal --port 4350`）
+// 零 Python、零 Node.js：基于纯 Rust 多线程 Tokio + SQLite WAL 提供毫秒级决策门禁、信号守卫、治理核、技能库与四层记忆 API
+程序：InfalHarness纯脑桥运行时服务
+底线：禁止整数溢出
+底线：最大步数 800000
+底线：最大本地操作 250000
+底线：允许表 governance_audit
+底线：允许表 world_state_kv
+底线：允许表 working_turns
+底线：允许表 semantic_facts
+底线：允许表 cold_episodes
+底线：允许表 skills_vault
+
+引入 "./decision_gate.infal" 作为 决策门
+引入 "./signal_guard.infal" 作为 信号卫
+引入 "./governance.infal" 作为 治理核
+引入 "./memory_store.infal" 作为 记忆库
+引入 "./skill_vault.infal" 作为 技能库
+引入 "./composer.infal" 作为 编排器
+
+导出 validate_decision, check_pre_signal, check_post_signal, precheck_plan, step_gate, decide_retry, decide_upgrade, verify_audit_chain, record_turn, bounded_context, audit_skill, register_skill, recall_skills
+
+定义方法 validate_decision，公开，接收（decision 为 任意，valid_entity_ids 为 任意 默认 空，self_target_error_code 为 文本 默认 "SELF_TARGET_CONFLICT"），返回 字典<文本, 任意>
+  返回 决策门.校验结构化决策(净化(decision), 净化(valid_entity_ids), 净化(self_target_error_code))
+
+定义方法 check_pre_signal，公开，接收（baseline 为 任意 默认 空，phase0 为 任意，live 为 任意，cancelled 为 布尔 默认 假，incident_error_code 为 文本 默认 "CRITICAL_INCIDENT_DETECTED"），返回 字典<文本, 任意>
+  返回 信号卫.裁决执行前信号门禁(净化(baseline), 净化(phase0), 净化(live), 净化(cancelled), 净化(incident_error_code))
+
+定义方法 check_post_signal，公开，接收（pre 为 任意，post 为 任意，cancelled 为 布尔 默认 假，incident_error_code 为 文本 默认 "CRITICAL_INCIDENT_DETECTED"），返回 字典<文本, 任意>
+  返回 信号卫.裁决执行后信号门禁(净化(pre), 净化(post), 净化(cancelled), 净化(incident_error_code))
+
+定义方法 precheck_plan，公开，接收（steps 为 任意，valid_entity_ids 为 任意 默认 空，self_target_error_code 为 文本 默认 "SELF_TARGET_CONFLICT"），返回 字典<文本, 任意>
+  返回 编排器.预审多步原子计划(净化(steps), 净化(valid_entity_ids), 净化(self_target_error_code))
+
+定义方法 step_gate，公开，接收（expected_gen 为 整数，current_gen 为 整数，cancelled 为 布尔，baseline 为 任意 默认 空，live 为 任意 默认 空，is_hold 为 布尔 默认 假），返回 字典<文本, 任意>
+  返回 编排器.核验步前执行门禁(净化(expected_gen), 净化(current_gen), 净化(cancelled), 净化(baseline), 净化(live), 净化(is_hold))
+
+定义方法 decide_retry，公开，接收（retries_done 为 整数，declared_max_retries 为 整数，recoverable 为 布尔，estop_active 为 布尔），返回 字典<文本, 任意>
+  设 判 为 治理核.裁决闭环重试预算(净化(retries_done), 净化(declared_max_retries), 净化(recoverable), 净化(estop_active))
+  设 _审 为 治理核.追加治理审计("decide_retry", 判)
+  返回 判
+
+定义方法 decide_upgrade，公开，接收（human_signed 为 布尔，verified 为 布尔，title_len 为 整数，has_id 为 布尔），返回 字典<文本, 任意>
+  设 判 为 治理核.裁决宪法升级权责分离(净化(human_signed), 净化(verified), 净化(title_len), 净化(has_id))
+  设 _审 为 治理核.追加治理审计("decide_upgrade", 判)
+  返回 判
+
+定义方法 verify_audit_chain，公开，只读，接收（），返回 字典<文本, 任意>
+  返回 治理核.校验治理审计链()
+
+定义方法 record_turn，公开，接收（utterance 为 文本，skill_id 为 文本，ok 为 布尔，blocked 为 布尔，summary 为 文本 默认 ""，max_turns 为 整数 默认 12），返回 字典<文本, 任意>
+  返回 记忆库.记录工作轮次(净化(utterance), 净化(skill_id), 净化(ok), 净化(blocked), 净化(summary), 净化(max_turns))
+
+定义方法 bounded_context，公开，只读，接收（working_limit 为 整数 默认 6，semantic_limit 为 整数 默认 12），返回 字典<文本, 任意>
+  返回 记忆库.构建有界上下文(净化(working_limit), 净化(semantic_limit))
+
+定义方法 audit_skill，公开，接收（source 为 文本），返回 字典<文本, 任意>
+  返回 技能库.审计技能反硬编码(净化(source))
+
+定义方法 register_skill，公开，接收（skill_id 为 文本，title 为 文本，description 为 文本，tags 为 文本，src_sha256 为 文本，ibc_sha256 为 文本，reuse_count 为 整数 默认 1），返回 字典<文本, 任意>
+  返回 技能库.注册签名技能(净化(skill_id), 净化(title), 净化(description), 净化(tags), 净化(src_sha256), 净化(ibc_sha256), 净化(reuse_count))
+
+定义方法 recall_skills，公开，只读，接收（query 为 文本，top_k 为 整数 默认 6），返回 字典<文本, 任意>
+  返回 {"ok": 真, "items": 技能库.召回最相关技能(净化(query), 净化(top_k))}

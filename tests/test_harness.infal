@@ -1,0 +1,86 @@
+// infal-harness v0.3.0 — 纯 Infal 端到端集成验证套件（`infal test tests/test_harness.infal`，零 Python 依赖）
+程序：InfalHarness纯脑桥端到端验证套件
+底线：禁止整数溢出
+底线：最大步数 800000
+底线：最大本地操作 250000
+底线：允许表 governance_audit
+底线：允许表 world_state_kv
+底线：允许表 working_turns
+底线：允许表 semantic_facts
+底线：允许表 cold_episodes
+底线：允许表 skills_vault
+
+引入 "../src/mod.infal" 作为 底座
+
+测试 H01_决策契约全场景正反拦截与非法白名单零异常
+  // 非法白名单（布尔/整数/字典/非串元素）一律结构化返回 ADAPTER_CONTRACT_VIOLATION
+  设 b1 为 底座.校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "a"}, 假)
+  设 b2 为 底座.校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "a"}, 7)
+  设 b3 为 底座.校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "a"}, {"a": 1})
+  设 b4 为 底座.校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "a"}, ["a", 123])
+  断言 b1["code"] 等于 "ADAPTER_CONTRACT_VIOLATION" 且 b2["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "非可迭代白名单必报结构化违约"
+  断言 b3["code"] 等于 "ADAPTER_CONTRACT_VIOLATION" 且 b4["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "字典与非字符串元素白名单必报结构化违约"
+  // 必填 decision、禁隐式兜底、白名单必填、防自指冲突、外层+子步 COMPOSE 原子校验
+  断言 底座.校验结构化决策({"target_id": "a"}, ["a"])["code"] 等于 "INVALID_DECISION_PAYLOAD"，说明 "缺 decision 必拒"
+  断言 底座.校验结构化决策({"decision": "REUSE", "implicit_fallback": 真}, ["a"])["code"] 等于 "IMPLICIT_FALLBACK_FORBIDDEN"，说明 "隐式兜底必拒"
+  断言 底座.校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "a"}, 空)["code"] 等于 "ENTITY_WHITELIST_REQUIRED"，说明 "缺实体白名单必拒"
+  断言 底座.校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "ID-A", "destination_entity_id": "id-a"}, ["id-a"])["code"] 等于 "SELF_TARGET_CONFLICT"，说明 "大小写归一自指必拒"
+  设 外坏 为 底座.校验结构化决策({"decision": "COMPOSE", "requires_target": 真, "target_id": "ghost", "steps": [{"decision": "REUSE", "target_id": "a"}]}, ["a"])
+  断言 外坏["allowed"] 等于 假 且 外坏["code"] 等于 "TARGET_ENTITY_NOT_FOUND"，说明 "COMPOSE 外层目标越界必拒"
+  设 合法 为 底座.校验结构化决策({"decision": "COMPOSE", "steps": [{"decision": "REUSE", "requires_target": 真, "target_id": "a"}, {"decision": "HOLD_NO_OP"}]}, ["a", "b"])
+  断言 合法["allowed"] 等于 真 且 合法["step_count"] 等于 2，说明 "合法 COMPOSE 原子通过"
+
+测试 H02_运行信号严格契约与跨代多集连续性门禁
+  // 跨代 1+1 / 2+1 / 1+2 / 2+2 同名令牌精确计数
+  设 c11 为 底座.裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 2, "incident_tokens": ["A"]}, {"halted": 假, "epoch": 3, "incident_tokens": ["A"]}, 假)
+  设 c21 为 底座.裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 2, "incident_tokens": ["A", "A"]}, {"halted": 假, "epoch": 3, "incident_tokens": ["A"]}, 假)
+  设 c12 为 底座.裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 2, "incident_tokens": ["A"]}, {"halted": 假, "epoch": 3, "incident_tokens": ["A", "A"]}, 假)
+  设 c22 为 底座.裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 2, "incident_tokens": ["A", "A"]}, {"halted": 假, "epoch": 3, "incident_tokens": ["A", "A"]}, 假)
+  设 先同后跨 为 底座.裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": ["A"]}, {"halted": 假, "epoch": 2, "incident_tokens": ["A"]}, 假)
+  断言 list.len(c11["new_incidents"]) 等于 2 且 list.len(c21["new_incidents"]) 等于 3，说明 "跨代 1+1=2, 2+1=3"
+  断言 list.len(c12["new_incidents"]) 等于 3 且 list.len(c22["new_incidents"]) 等于 4，说明 "跨代 1+2=3, 2+2=4"
+  断言 list.len(先同后跨["new_incidents"]) 等于 2，说明 "先同代新增后换代重现=2"
+  // 急停并发事故完整留痕
+  设 停并 为 底座.裁决执行前信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": ["E1"]}, {"halted": 真, "epoch": 2, "incident_tokens": ["E2"]}, 假)
+  断言 停并["error_code"] 等于 "ABORT_ESTOP_ACTIVE" 且 list.len(停并["new_incidents"]) 等于 2 且 停并["epoch_changed"] 等于 真，说明 "急停同时保留并发事故与换代标记"
+  // 执行后闭环重置与新增事故拒绝虚假成功
+  设 后重 为 底座.裁决执行后信号门禁({"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 2, "incident_tokens": []}, 假)
+  断言 后重["error_code"] 等于 "STATE_EPOCH_RESET"，说明 "执行期设备重置必报 STATE_EPOCH_RESET"
+
+测试 H03_多步原子编排与执行前最终取消检查
+  断言 底座.预审多步原子计划([{"decision": "", "skill_id": "s1"}], ["a"])["error_code"] 等于 "INVALID_DECISION_PAYLOAD"，说明 "空字符串 decision 必拒"
+  断言 底座.预审多步原子计划([{"decision": 假, "skill_id": "s1"}], ["a"])["error_code"] 等于 "INVALID_DECISION_PAYLOAD"，说明 "非字符串 decision 必拒"
+  设 末步取消 为 底座.核验步前执行门禁(1, 2, 假, {"halted": 假, "epoch": 1}, {"halted": 假, "epoch": 1}, 假)
+  设 显式取消 为 底座.核验步前执行门禁(1, 1, 真, {"halted": 假, "epoch": 1}, {"halted": 假, "epoch": 1}, 假)
+  断言 末步取消["allow_exec"] 等于 假 且 末步取消["error_code"] 等于 "ABORT_ESTOP_ACTIVE"，说明 "代次推进触发最终取消拦截"
+  断言 显式取消["allow_exec"] 等于 假 且 显式取消["error_code"] 等于 "ABORT_ESTOP_ACTIVE"，说明 "显式取消标志触发最终取消拦截"
+
+测试 H04_治理权责分离与SQLite哈希链审计防篡改
+  设 拒1 为 底座.裁决宪法升级权责分离(假, 真, 10, 真)
+  设 批1 为 底座.裁决宪法升级权责分离(真, 真, 10, 真)
+  断言 拒1["allow"] 等于 假 且 批1["allow"] 等于 真，说明 "权责分离硬门禁生效"
+  设 _a1 为 底座.追加治理审计("upgrade_reject", 拒1)
+  设 _a2 为 底座.追加治理审计("upgrade_approve", 批1)
+  设 链1 为 底座.校验治理审计链()
+  断言 链1["ok"] 等于 真 且 链1["count"] 至少 2，说明 "正常追加审计链校验通过"
+  // 直接篡改 SQLite 中第一条审计记录 -> 必须立刻检出 ENTRY_HASH_TAMPERED
+  设 _改 为 改数据("UPDATE governance_audit SET action = 'tampered_action' WHERE id = ?", [_a1["id"]])
+  设 链2 为 底座.校验治理审计链()
+  断言 链2["ok"] 等于 假 且 链2["code"] 等于 "ENTRY_HASH_TAMPERED"，说明 "SQLite 直接篡改必须被哈希链秒级识破"
+
+测试 H05_签名技能库防篡改与宪法升级级联标废及记忆隔离
+  设 码 为 "设 参数 为 proc.args()\n打印 参数[0]\n"
+  设 字 为 "{\"signed\":true}"
+  断言 底座.审计技能反硬编码(码)["ok"] 等于 真，说明 "纯参数化技能通过反硬编码审计"
+  设 _r1 为 底座.注册签名技能("sk_clean_01", "安全调度任务", "动态调度指定目标", "调度 任务 目标", crypto.sha256(码), crypto.sha256(字), 3)
+  断言 底座.校验技能防篡改("sk_clean_01", 码, 字)["ok"] 等于 真，说明 "原封摘要验签放行"
+  断言 底座.校验技能防篡改("sk_clean_01", 码 拼上 " ", 字)["code"] 等于 "VAULT_TAMPER_DETECTED"，说明 "篡改源码立即报 VAULT_TAMPER_DETECTED"
+  设 废果 为 底座.标废全部旧技能()
+  断言 废果["ok"] 等于 真 且 底座.校验技能防篡改("sk_clean_01", 码, 字)["code"] 等于 "SKILL_INVALIDATED_OR_ARCHIVED"，说明 "宪法升级级联淘汰旧技能"
+  // 四层记忆 O(1) 裁剪
+  设 _w1 为 底座.记录工作轮次("任务1", "sk_clean_01", 真, 假, "ok", 4)
+  设 _w2 为 底座.记录工作轮次("任务2", "sk_clean_01", 真, 假, "ok", 4)
+  设 _w3 为 底座.记录工作轮次("任务3", "sk_clean_01", 真, 假, "ok", 4)
+  设 _w4 为 底座.记录工作轮次("任务4", "sk_clean_01", 真, 假, "ok", 4)
+  设 _w5 为 底座.记录工作轮次("任务5", "sk_clean_01", 真, 假, "ok", 4)
+  断言 list.len(底座.读取工作记忆(10)) 至多 4，说明 "工作记忆严格裁剪在 4 条以内"

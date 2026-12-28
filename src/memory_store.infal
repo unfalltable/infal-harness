@@ -1,0 +1,138 @@
+// infal-harness v0.3.0 — 纯 Infal 四层有界 SQLite 记忆存储模块（零 Python、O(1) Prompt 边界）
+模块：四层有界记忆存储
+底线：禁止整数溢出
+底线：最大步数 600000
+底线：最大本地操作 200000
+底线：允许表 world_state_kv
+底线：允许表 working_turns
+底线：允许表 semantic_facts
+底线：允许表 cold_episodes
+
+导出 确保记忆表, 更新实时世界状态, 读取实时世界状态, 记录工作轮次, 读取工作记忆, 保存语义事实, 读取语义记忆, 记录冷情景日志, 检索冷事故日志, 构建有界上下文
+
+定义方法 确保记忆表，接收（），返回 布尔
+  设 _t0 为 建表("CREATE TABLE IF NOT EXISTS world_state_kv (k TEXT PRIMARY KEY, val_json TEXT NOT NULL, updated_ms INTEGER NOT NULL)", [])
+  设 _t1 为 建表("CREATE TABLE IF NOT EXISTS working_turns (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, utterance TEXT NOT NULL, skill_id TEXT NOT NULL, ok INTEGER NOT NULL, blocked INTEGER NOT NULL, summary TEXT NOT NULL)", [])
+  设 _t2 为 建表("CREATE TABLE IF NOT EXISTS semantic_facts (fact_key TEXT PRIMARY KEY, fact_json TEXT NOT NULL, updated_ms INTEGER NOT NULL)", [])
+  设 _t3 为 建表("CREATE TABLE IF NOT EXISTS cold_episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, utterance TEXT NOT NULL, skill_id TEXT NOT NULL, ok INTEGER NOT NULL, blocked INTEGER NOT NULL, is_incident INTEGER NOT NULL, detail_json TEXT NOT NULL)", [])
+  返回 真
+
+// Tier 0: 实时世界状态（写入多 worker 共享 SQLite WAL，仅保留最新感知真值，绝不被历史记忆污染）
+定义方法 更新实时世界状态，接收（快照 为 字典<文本, 任意>），返回 布尔
+  设 _就绪 为 确保记忆表()
+  设 _写 为 改数据("INSERT OR REPLACE INTO world_state_kv (k, val_json, updated_ms) VALUES (?, ?, ?)", ["tier0_world_state", 转JSON(快照), time.now_ms()])
+  返回 真
+
+定义方法 读取实时世界状态，只读，接收（），返回 字典<文本, 任意>
+  尝试
+    设 行们 为 查数据("SELECT val_json FROM world_state_kv WHERE k = ? LIMIT 1", ["tier0_world_state"])
+    如果 list.len(行们) 超过 0 则
+      设 析 为 解析JSON(净化(转文本(行们[0]["val_json"])))
+      如果 type.of(析) 等于 "map" 则
+        返回 析
+  捕获 _未建表
+    设 _空 为 0
+  返回 {}
+
+// Tier 1: 有界滑动工作记忆（自动裁剪至 max_turns 条，严格 O(1) Prompt 占用）
+定义方法 记录工作轮次，接收（指令 为 文本，技能号 为 文本，成功 为 布尔，拦截 为 布尔，摘要 为 文本，最大轮数 为 整数 默认 12），返回 字典<文本, 任意>
+  设 _就绪 为 确保记忆表()
+  可变 有效上限(整数) 为 最大轮数
+  如果 有效上限 低于 4 则
+    把 有效上限 改为 4
+  如果 有效上限 超过 64 则
+    把 有效上限 改为 64
+  设 成整 为 1
+  可变 实成(整数) 为 0
+  如果 成功 等于 真 则
+    把 实成 改为 成整
+  可变 实拦(整数) 为 0
+  如果 拦截 等于 真 则
+    把 实拦 改为 1
+  设 _写 为 改数据("INSERT INTO working_turns (ts_ms, utterance, skill_id, ok, blocked, summary) VALUES (?, ?, ?, ?, ?, ?)", [time.now_ms(), 净化(指令), 净化(技能号), 实成, 实拦, 净化(摘要)])
+  设 _剪 为 改数据("DELETE FROM working_turns WHERE id NOT IN (SELECT id FROM working_turns ORDER BY id DESC LIMIT ?)", [有效上限])
+  设 计行 为 查数据("SELECT COUNT(*) AS cnt FROM working_turns", [])
+  设 当前数 为 净化(转整数(计行[0]["cnt"]))
+  返回 {"ok": 真, "working_count": 当前数, "max_turns": 有效上限}
+
+定义方法 读取工作记忆，只读，接收（条数 为 整数 默认 12），返回 列表<字典<文本, 任意>>
+  可变 限(整数) 为 条数
+  如果 限 低于 1 则
+    把 限 改为 1
+  如果 限 超过 64 则
+    把 限 改为 64
+  尝试
+    返回 查数据("SELECT id, ts_ms, utterance, skill_id, ok, blocked, summary FROM working_turns ORDER BY id DESC LIMIT ?", [限])
+  捕获 _未建表
+    返回 []
+
+// Tier 2: 语义记忆（按 key 幂等覆盖，存实体原点/用户偏好）
+定义方法 保存语义事实，接收（键 为 文本，值 为 任意），返回 布尔
+  设 _就绪 为 确保记忆表()
+  设 洁键 为 净化(str.trim(键))
+  如果 str.len(洁键) 等于 0 则
+    返回 假
+  设 _写 为 改数据("INSERT INTO semantic_facts (fact_key, fact_json, updated_ms) VALUES (?, ?, ?) ON CONFLICT(fact_key) DO UPDATE SET fact_json=excluded.fact_json, updated_ms=excluded.updated_ms", [洁键, 转JSON(值), time.now_ms()])
+  返回 真
+
+定义方法 读取语义记忆，只读，接收（上限 为 整数 默认 32），返回 列表<字典<文本, 任意>>
+  可变 限(整数) 为 上限
+  如果 限 低于 1 则
+    把 限 改为 1
+  如果 限 超过 128 则
+    把 限 改为 128
+  尝试
+    返回 查数据("SELECT fact_key, fact_json, updated_ms FROM semantic_facts ORDER BY updated_ms DESC LIMIT ?", [限])
+  捕获 _未建表
+    返回 []
+
+// Tier 3: 冷情景日志（仅按需复盘检索，绝不直接灌入常规规划 Prompt）
+定义方法 记录冷情景日志，接收（指令 为 文本，技能号 为 文本，成功 为 布尔，拦截 为 布尔，是否事故 为 布尔，详情 为 字典<文本, 任意>），返回 字典<文本, 任意>
+  设 _就绪 为 确保记忆表()
+  可变 实成(整数) 为 0
+  如果 成功 等于 真 则
+    把 实成 改为 1
+  可变 实拦(整数) 为 0
+  如果 拦截 等于 真 则
+    把 实拦 改为 1
+  可变 实事(整数) 为 0
+  如果 是否事故 等于 真 则
+    把 实事 改为 1
+  设 写果 为 改数据("INSERT INTO cold_episodes (ts_ms, utterance, skill_id, ok, blocked, is_incident, detail_json) VALUES (?, ?, ?, ?, ?, ?, ?)", [time.now_ms(), 净化(指令), 净化(技能号), 实成, 实拦, 实事, 转JSON(详情)])
+  返回 {"ok": 真, "episode_id": 写果["lastInsertRowId"]}
+
+定义方法 检索冷事故日志，只读，接收（条数 为 整数 默认 10），返回 列表<字典<文本, 任意>>
+  可变 限(整数) 为 条数
+  如果 限 低于 1 则
+    把 限 改为 1
+  如果 限 超过 100 则
+    把 限 改为 100
+  尝试
+    返回 查数据("SELECT id, ts_ms, utterance, skill_id, ok, blocked, detail_json FROM cold_episodes WHERE is_incident = 1 ORDER BY id DESC LIMIT ?", [限])
+  捕获 _未建表
+    返回 []
+
+// 构建严格 O(1) 有界规划上下文（Tier-0 实时状态 + Tier-1 最近 N 轮 + Tier-2 语义摘要，隔离 Tier-3 冷日志）
+定义方法 构建有界上下文，只读，接收（工作条数 为 整数 默认 6，语义条数 为 整数 默认 12），返回 字典<文本, 任意>
+  设 世界 为 读取实时世界状态()
+  设 近期 为 读取工作记忆(工作条数)
+  设 语义 为 读取语义记忆(语义条数)
+  返回 {"world_state": 世界, "recent_turns": 近期, "semantic_facts": 语义}
+
+测试 校验四层记忆裁剪与冷热隔离
+  设 _清1 为 确保记忆表()
+  设 _更 为 更新实时世界状态({"epoch": 7, "online": 真})
+  设 读世 为 读取实时世界状态()
+  断言 读世["epoch"] 等于 7，说明 "Tier-0 实时世界状态必须可读"
+  可变 轮(整数) 为 0
+  当 轮 低于 8 时
+    设 _记 为 记录工作轮次("指令-" 拼上 转文本(轮), "sk_1", 真, 假, "完成", 5)
+    把 轮 改为 轮 加上 1
+  设 工作 为 读取工作记忆(20)
+  断言 list.len(工作) 至多 5，说明 "Tier-1 工作记忆必须严格裁剪在 max_turns=5 以内"
+  设 _语 为 保存语义事实("origin:item_a", {"x": 100, "y": 50})
+  设 _冷 为 记录冷情景日志("故障测试", "sk_bad", 假, 真, 真, {"code": "FAULT"})
+  设 事故 为 检索冷事故日志(5)
+  断言 list.len(事故) 至少 1，说明 "Tier-3 事故日志应可按需检索"
+  设 上下 为 构建有界上下文(4, 8)
+  断言 list.len(上下["recent_turns"]) 至多 4，说明 "构建有界上下文严格 O(1)"

@@ -1,0 +1,195 @@
+// infal-harness v0.3.0 — 纯 Infal 签名技能库、防篡改摘要与反硬编码静态审计模块（零 Python、零领域硬编码）
+模块：签名技能库与反硬编码审计
+底线：禁止整数溢出
+底线：最大步数 800000
+底线：最大本地操作 250000
+底线：允许表 skills_vault
+
+导出 剥离注释行, 审计技能反硬编码, 确保技能库表, 注册签名技能, 校验技能防篡改, 标废全部旧技能, 归档低频技能, 召回最相关技能
+
+// 1. 剥离单行 // 注释与测试块（避免测试夹具字面量触发反硬编码误报）
+定义方法 剥离注释行，纯函数，接收（源码 为 文本），返回 文本
+  设 行们 为 str.lines(源码)
+  可变 产出(列表<文本>) 为 []
+  可变 在测试块(布尔) 为 假
+  可变 序(整数) 为 0
+  当 序 低于 list.len(行们) 时
+    设 原行 为 行们[序]
+    设 剪行 为 str.trim_start(原行)
+    如果 str.starts_with(剪行, "//") 等于 假 则
+      // 检测顶层 测试 / 性质 块起始
+      如果 str.starts_with(原行, "测试 ") 或 str.starts_with(原行, "性质 ") 或 str.starts_with(原行, "#测试") 或 str.starts_with(原行, "#性质") 则
+        把 在测试块 改为 真
+      否则 如果 在测试块 等于 真 且 str.len(剪行) 超过 0 且 str.starts_with(原行, " ") 等于 假 且 str.starts_with(原行, "\t") 等于 假 则
+        把 在测试块 改为 假
+      如果 在测试块 等于 假 则
+        设 注位 为 str.index_of(原行, "//")
+        可变 净行(文本) 为 原行
+        如果 注位 至少 0 则
+          把 净行 改为 str.slice(原行, 0, 注位)
+        把 产出 改为 list.concat(产出, [净行])
+    把 序 改为 序 加上 1
+  返回 str.join(产出, "\n")
+
+// 2. 领域无关反硬编码静态审计（支持可插拔规则模式，默认规则禁止在通用可复用技能中硬编码具体实体编号）
+定义方法 审计技能反硬编码，纯函数，关键规则，接收（源码 为 文本，附加正则们 为 列表<文本> 默认 []，要求参数化 为 布尔 默认 真），返回 字典<文本, 任意>
+  设 正文 为 剥离注释行(源码)
+  可变 违例们(列表<文本>) 为 []
+  如果 要求参数化 等于 真 且 str.contains(正文, "proc.args(") 等于 假 且 str.contains(正文, "公开") 等于 假 则
+    把 违例们 改为 list.concat(违例们, ["CONSTITUTION_MISSING_PARAMETERIZATION: 可复用原子技能必须经 proc.args() 或公开方法参数动态接收运行目标"])
+  // 默认领域无关规则：拦截硬编码实体/节点/资源编号字面常量（如 实体ID = "ENT-998877" / entity_id = "OBJ-123"）
+  设 默认模式 为 "(?:设|可变)\\s+\\S*(?:实体|对象|节点|目标|资源|entity|object|target|node|resource)_?(?:ID|Id|id|编号|号)\\s+为\\s+\"[A-Za-z0-9_-]{3,}\""
+  如果 regex.match(默认模式, 正文) 等于 真 则
+    把 违例们 改为 list.concat(违例们, ["CONSTITUTION_HARDCODED_LITERAL: 严禁在通用可复用技能中硬编码具体实体编号常量，必须由运行期参数动态传入"])
+  // 执行调用方注入的可插拔领域规则正则
+  可变 序(整数) 为 0
+  当 序 低于 list.len(附加正则们) 时
+    设 模 为 附加正则们[序]
+    如果 str.len(str.trim(模)) 超过 0 且 regex.match(模, 正文) 等于 真 则
+      把 违例们 改为 list.concat(违例们, ["CONSTITUTION_CUSTOM_LITERAL_VIOLATION: 命中可插拔反硬编码规则 #" 拼上 转文本(序 加上 1)])
+    把 序 改为 序 加上 1
+  返回 {"ok": list.len(违例们) 等于 0, "errors": 违例们}
+
+// 3. SQLite 签名技能库表
+定义方法 确保技能库表，接收（），返回 布尔
+  设 _建 为 建表("CREATE TABLE IF NOT EXISTS skills_vault (skill_id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, tags_text TEXT NOT NULL, src_sha256 TEXT NOT NULL, ibc_sha256 TEXT NOT NULL, reuse_count INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', updated_ms INTEGER NOT NULL)", [])
+  返回 真
+
+// 4. 注册/更新已通过 4 道门禁与 Ed25519+TCB 验签的原子技能元数据
+定义方法 注册签名技能，接收（技能号 为 文本，标题 为 文本，描述 为 文本，标签文 为 文本，源码摘要 为 文本，字节码摘要 为 文本，初始复用 为 整数 默认 1），返回 字典<文本, 任意>
+  设 _就绪 为 确保技能库表()
+  设 洁号 为 净化(str.trim(技能号))
+  如果 str.len(洁号) 等于 0 则
+    返回 {"ok": 假, "code": "INVALID_SKILL_ID"}
+  可变 复用(整数) 为 初始复用
+  如果 复用 低于 1 则
+    把 复用 改为 1
+  设 _写 为 改数据("INSERT INTO skills_vault (skill_id, title, description, tags_text, src_sha256, ibc_sha256, reuse_count, status, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?) ON CONFLICT(skill_id) DO UPDATE SET title=excluded.title, description=excluded.description, tags_text=excluded.tags_text, src_sha256=excluded.src_sha256, ibc_sha256=excluded.ibc_sha256, reuse_count=excluded.reuse_count, status='active', updated_ms=excluded.updated_ms", [洁号, 净化(标题), 净化(描述), 净化(标签文), 净化(源码摘要), 净化(字节码摘要), 复用, time.now_ms()])
+  返回 {"ok": 真, "skill_id": 洁号, "status": "active"}
+
+// 5. Fail-Closed 磁盘摘要防篡改校验（同时核对状态是否已因宪法升级而标废）
+定义方法 校验技能防篡改，接收（技能号 为 文本，实测源码内容 为 文本，实测字节码内容 为 文本），返回 字典<文本, 任意>
+  设 _就绪 为 确保技能库表()
+  设 行们 为 查数据("SELECT skill_id, src_sha256, ibc_sha256, status, reuse_count FROM skills_vault WHERE skill_id = ?", [净化(技能号)])
+  如果 list.len(行们) 等于 0 则
+    返回 {"ok": 假, "code": "SKILL_NOT_FOUND"}
+  设 行 为 行们[0]
+  设 态 为 净化(转文本(行["status"]))
+  如果 态 不是 "active" 则
+    返回 {"ok": 假, "code": "SKILL_INVALIDATED_OR_ARCHIVED", "status": 态}
+  设 实源哈 为 crypto.sha256(实测源码内容)
+  设 实字哈 为 crypto.sha256(实测字节码内容)
+  设 存源哈 为 净化(转文本(行["src_sha256"]))
+  设 存字哈 为 净化(转文本(行["ibc_sha256"]))
+  如果 crypto.constant_time_eq(实源哈, 存源哈) 等于 假 或 crypto.constant_time_eq(实字哈, 存字哈) 等于 假 则
+    返回 {"ok": 假, "code": "VAULT_TAMPER_DETECTED", "reason": "SHA-256 摘要与封签记录不匹配，拒绝执行"}
+  设 新复用 为 净化(转整数(行["reuse_count"])) 加上 1
+  设 _加 为 改数据("UPDATE skills_vault SET reuse_count = ?, updated_ms = ? WHERE skill_id = ?", [新复用, time.now_ms(), 净化(技能号)])
+  返回 {"ok": 真, "code": "VERIFIED_INTACT", "reuse_count": 新复用}
+
+// 6. 宪法升级级联淘汰：将全部旧版活跃技能标废（invalidated），强制按新宪法重验
+定义方法 标废全部旧技能，接收（），返回 字典<文本, 任意>
+  设 _就绪 为 确保技能库表()
+  设 改果 为 改数据("UPDATE skills_vault SET status = 'invalidated', updated_ms = ? WHERE status = 'active'", [time.now_ms()])
+  返回 {"ok": 真, "invalidated_count": 改果["changes"]}
+
+// 7. 低频技能 GC 归档：将复用次数低于阈值且超出活跃上限的技能归档
+定义方法 归档低频技能，接收（最低复用 为 整数 默认 2），返回 字典<文本, 任意>
+  设 _就绪 为 确保技能库表()
+  设 改果 为 改数据("UPDATE skills_vault SET status = 'archived', updated_ms = ? WHERE status = 'active' AND reuse_count < ?", [time.now_ms(), 最低复用])
+  返回 {"ok": 真, "archived_count": 改果["changes"]}
+
+// 内部辅助：CJK 二元组 + ASCII 词项匹配打分（零第三方分词依赖）
+定义方法 计算匹配分，纯函数，接收（查询文 为 文本，候选文 为 文本，复用次数 为 整数），返回 整数
+  设 查低 为 str.lower(str.trim(查询文))
+  设 候低 为 str.lower(候选文)
+  如果 str.len(查低) 等于 0 则
+    返回 0
+  可变 得分(整数) 为 0
+  如果 str.contains(候低, 查低) 等于 真 则
+    把 得分 改为 得分 加上 100
+  // 空格分词命中（英文/标识符）
+  设 词们 为 str.split(查低, " ")
+  可变 词序(整数) 为 0
+  当 词序 低于 list.len(词们) 时
+    设 词 为 str.trim(词们[词序])
+    如果 str.len(词) 至少 2 且 str.contains(候低, 词) 等于 真 则
+      把 得分 改为 得分 加上 25
+    把 词序 改为 词序 加上 1
+  // 中文/Unicode 相邻二元组命中
+  设 字们 为 str.chars(查低)
+  可变 字序(整数) 为 0
+  当 (字序 加上 1) 低于 list.len(字们) 时
+    设 二元 为 字们[字序] 拼上 字们[字序 加上 1]
+    如果 str.trim(二元) 等于 二元 且 str.len(二元) 等于 2 且 str.contains(候低, 二元) 等于 真 则
+      把 得分 改为 得分 加上 18
+    把 字序 改为 字序 加上 1
+  如果 得分 超过 0 则
+    可变 复用加分(整数) 为 复用次数
+    如果 复用加分 超过 20 则
+      把 复用加分 改为 20
+    把 得分 改为 得分 加上 复用加分
+  返回 得分
+
+// 8. Top-K 活跃技能召回（严格只读，仅扫描 active 状态，隔离已标废/已归档技能）
+定义方法 召回最相关技能，只读，接收（查询文 为 文本，条数 为 整数 默认 6），返回 列表<字典<文本, 任意>>
+  可变 限(整数) 为 条数
+  如果 限 低于 1 则
+    把 限 改为 1
+  如果 限 超过 32 则
+    把 限 改为 32
+  可变 活跃行(列表<字典<文本, 任意>>) 为 []
+  尝试
+    把 活跃行 改为 查数据("SELECT skill_id, title, description, tags_text, reuse_count FROM skills_vault WHERE status = 'active'", [])
+  捕获 _未建表
+    返回 []
+  可变 候选们(列表<字典<文本, 任意>>) 为 []
+  可变 序(整数) 为 0
+  当 序 低于 list.len(活跃行) 时
+    设 行 为 活跃行[序]
+    设 洁号 为 净化(转文本(行["skill_id"]))
+    设 洁标 为 净化(转文本(行["title"]))
+    设 洁描 为 净化(转文本(行["description"]))
+    设 洁签 为 净化(转文本(行["tags_text"]))
+    设 洁复 为 净化(转整数(行["reuse_count"]))
+    设 全文 为 洁号 拼上 " " 拼上 洁标 拼上 " " 拼上 洁描 拼上 " " 拼上 洁签
+    设 分 为 净化(计算匹配分(净化(查询文), 全文, 洁复))
+    如果 分 超过 0 则
+      把 候选们 改为 list.concat(候选们, [{"skill_id": 洁号, "title": 洁标, "score": 分, "reuse_count": 洁复}])
+    把 序 改为 序 加上 1
+  // 选择排序取前 K 项（纯 Infal 确定性排序）
+  可变 已选(列表<字典<文本, 任意>>) 为 []
+  可变 剩余(列表<字典<文本, 任意>>) 为 候选们
+  当 list.len(已选) 低于 限 且 list.len(剩余) 超过 0 时
+    可变 最佳位(整数) 为 0
+    可变 扫描(整数) 为 1
+    当 扫描 低于 list.len(剩余) 时
+      如果 转整数(剩余[扫描]["score"]) 超过 转整数(剩余[最佳位]["score"]) 则
+        把 最佳位 改为 扫描
+      把 扫描 改为 扫描 加上 1
+    把 已选 改为 list.concat(已选, [剩余[最佳位]])
+    可变 下轮(列表<字典<文本, 任意>>) 为 []
+    可变 搬(整数) 为 0
+    当 搬 低于 list.len(剩余) 时
+      如果 搬 不是 最佳位 则
+        把 下轮 改为 list.concat(下轮, [剩余[搬]])
+      把 搬 改为 搬 加上 1
+    把 剩余 改为 下轮
+  返回 已选
+
+测试 校验反硬编码审计与防篡改与CJK召回
+  设 坏码 为 "设 实体ID 为 \"ENT-998877\"\n设 参数 为 proc.args()\n"
+  设 好码 为 "设 参数 为 proc.args()\n设 目标 为 参数[0]\n测试 样例\n  设 实体ID 为 \"ENT-998877\"\n"
+  设 审坏 为 审计技能反硬编码(坏码)
+  设 审好 为 审计技能反硬编码(好码)
+  断言 审坏["ok"] 等于 假，说明 "硬编码实体编号常量必须被默认领域无关规则拦截"
+  断言 审好["ok"] 等于 真，说明 "测试块内字面量与纯参数化代码必须放行"
+  设 _就绪 为 确保技能库表()
+  设 原码 为 "程序：测试技能\n打印 1\n"
+  设 原字 为 "{\"ok\":true}"
+  设 _注1 为 注册签名技能("sk_blue_container", "安全搬运容器", "把指定目标容器平稳移动至安全区", "容器 搬运 安全区", crypto.sha256(原码), crypto.sha256(原字), 5)
+  设 验好 为 校验技能防篡改("sk_blue_container", 原码, 原字)
+  设 验篡 为 校验技能防篡改("sk_blue_container", 原码 拼上 "//tamper", 原字)
+  断言 验好["ok"] 等于 真 且 验篡["code"] 等于 "VAULT_TAMPER_DETECTED"，说明 "完整摘要放行，磁盘篡改必报 VAULT_TAMPER_DETECTED"
+  设 召回 为 召回最相关技能("搬运容器到安全区", 3)
+  断言 list.len(召回) 至少 1 且 净化(转文本(召回[0]["skill_id"])) 等于 "sk_blue_container"，说明 "中文二元组 Top-K 召回必须命中首位"

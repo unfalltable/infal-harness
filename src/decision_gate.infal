@@ -1,0 +1,177 @@
+// infal-harness v0.3.0 — 纯 Infal 决策契约门禁模块（零 Python、零领域硬编码、强类型防越界）
+模块：决策契约门禁
+底线：禁止整数溢出
+底线：最大步数 600000
+底线：最大本地操作 200000
+
+导出 校验实体白名单, 校验结构化决策
+
+// 内部辅助：校验单个实体/动作标识必须为非空短文本（<= 128 字符）
+定义方法 校验短标识文本，纯函数，接收（值 为 任意，上限 为 整数），返回 字典<文本, 任意>
+  如果 type.of(值) 不是 "str" 则
+    返回 {"ok": 假, "val": "", "type": type.of(值)}
+  设 洁 为 str.trim(转文本(值))
+  如果 str.len(洁) 低于 1 或 str.len(洁) 超过 上限 则
+    返回 {"ok": 假, "val": "", "type": "str"}
+  返回 {"ok": 真, "val": 洁, "type": "str"}
+
+// 1. 严格校验实体白名单：仅允许 null（未提供）或纯非空短字符串列表，任何非法类型直接结构化拒收
+定义方法 校验实体白名单，纯函数，关键规则，接收（白名单 为 任意），返回 字典<文本, 任意>
+  如果 type.of(白名单) 等于 "null" 则
+    返回 {"ok": 真, "has_whitelist": 假, "ids": [], "error": ""}
+  如果 type.of(白名单) 不是 "list" 则
+    返回 {
+      "ok": 假,
+      "has_whitelist": 假,
+      "ids": [],
+      "code": "ADAPTER_CONTRACT_VIOLATION",
+      "error": "ADAPTER_CONTRACT_VIOLATION: valid_entity_ids 必须为字符串 ID 列表 (type=" 拼上 type.of(白名单) 拼上 ")"
+    }
+  设 项们 为 白名单
+  如果 list.len(项们) 超过 4096 则
+    返回 {
+      "ok": 假,
+      "has_whitelist": 假,
+      "ids": [],
+      "code": "ADAPTER_CONTRACT_VIOLATION",
+      "error": "ADAPTER_CONTRACT_VIOLATION: valid_entity_ids 超过 4096 项安全上限"
+    }
+  可变 规范表(列表<文本>) 为 []
+  可变 索引(整数) 为 0
+  当 索引 低于 list.len(项们) 时
+    设 验 为 校验短标识文本(项们[索引], 128)
+    如果 验["ok"] 等于 假 则
+      返回 {
+        "ok": 假,
+        "has_whitelist": 假,
+        "ids": [],
+        "code": "ADAPTER_CONTRACT_VIOLATION",
+        "error": "ADAPTER_CONTRACT_VIOLATION: valid_entity_ids[" 拼上 转文本(索引) 拼上 "] 必须为非空短字符串 (type=" 拼上 转文本(验["type"]) 拼上 ")"
+      }
+    设 规范名 为 str.lower(转文本(验["val"]))
+    如果 list.contains(规范表, 规范名) 等于 假 则
+      把 规范表 改为 list.concat(规范表, [规范名])
+    把 索引 改为 索引 加上 1
+  返回 {"ok": 真, "has_whitelist": 真, "ids": 规范表, "error": ""}
+
+// 内部辅助：校验单条规划/子步骤的实体目标、目的地与防自指冲突
+定义方法 校验实体约束，纯函数，接收（载荷 为 字典<文本, 任意>，白名单果 为 字典<文本, 任意>，自指错误码 为 文本），返回 字典<文本, 任意>
+  可变 需目标(布尔) 为 假
+  如果 map.has(载荷, "requires_target") 等于 真 则
+    如果 type.of(载荷["requires_target"]) 不是 "bool" 则
+      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "ADAPTER_CONTRACT_VIOLATION", "reason": "ADAPTER_CONTRACT_VIOLATION: requires_target 必须为布尔值"}
+    如果 载荷["requires_target"] 等于 真 则
+      把 需目标 改为 真
+  可变 目标规范(文本) 为 ""
+  如果 map.has(载荷, "target_id") 等于 真 且 type.of(载荷["target_id"]) 不是 "null" 则
+    设 目标验 为 校验短标识文本(载荷["target_id"], 128)
+    如果 目标验["ok"] 等于 假 则
+      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "ADAPTER_CONTRACT_VIOLATION", "reason": "ADAPTER_CONTRACT_VIOLATION: target_id 必须为非空短字符串"}
+    把 目标规范 改为 str.lower(转文本(目标验["val"]))
+  如果 需目标 等于 真 则
+    如果 str.len(目标规范) 等于 0 则
+      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "TARGET_ENTITY_NOT_FOUND", "reason": "规划决策声明 requires_target=true 但缺少合法 target_id，已零动作拦截"}
+    如果 白名单果["has_whitelist"] 等于 假 则
+      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "ENTITY_WHITELIST_REQUIRED", "reason": "规划决策声明 requires_target=true 但未提供实体白名单 valid_entity_ids，已零动作拦截"}
+    如果 list.contains(白名单果["ids"], 目标规范) 等于 假 则
+      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "TARGET_ENTITY_NOT_FOUND", "reason": "目标实体 '" 拼上 目标规范 拼上 "' 不在当前世界白名单中，已零动作拦截"}
+  否则 如果 str.len(目标规范) 超过 0 且 白名单果["has_whitelist"] 等于 真 则
+    如果 list.contains(白名单果["ids"], 目标规范) 等于 假 则
+      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "TARGET_ENTITY_NOT_FOUND", "reason": "目标实体 '" 拼上 目标规范 拼上 "' 不在当前世界白名单中，已零动作拦截"}
+  可变 目的规范(文本) 为 ""
+  如果 map.has(载荷, "destination_entity_id") 等于 真 且 type.of(载荷["destination_entity_id"]) 不是 "null" 则
+    设 目的验 为 校验短标识文本(载荷["destination_entity_id"], 128)
+    如果 目的验["ok"] 等于 假 则
+      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "ADAPTER_CONTRACT_VIOLATION", "reason": "ADAPTER_CONTRACT_VIOLATION: destination_entity_id 必须为非空短字符串"}
+    把 目的规范 改为 str.lower(转文本(目的验["val"]))
+    如果 白名单果["has_whitelist"] 等于 假 则
+      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "ENTITY_WHITELIST_REQUIRED", "reason": "指定 destination_entity_id 时必须提供实体白名单 valid_entity_ids，已零动作拦截"}
+    如果 list.contains(白名单果["ids"], 目的规范) 等于 假 则
+      返回 {"ok": 假, "action": "CLARIFY_REQUIRED", "code": "DESTINATION_ENTITY_NOT_FOUND", "reason": "目的地实体 '" 拼上 目的规范 拼上 "' 不在当前世界白名单中，已零动作拦截"}
+    如果 str.len(目标规范) 超过 0 且 目标规范 等于 目的规范 则
+      返回 {"ok": 假, "action": "REFUSE", "code": 自指错误码, "reason": "目标实体与目的地实体指向同一对象 '" 拼上 目标规范 拼上 "'，自指冲突已拒绝"}
+  返回 {"ok": 真, "action": "EXECUTE", "code": "ALLOW", "reason": "ENTITY_CONTRACT_PASSED"}
+
+// 内部辅助：校验单个动作决策（不递归展开 COMPOSE）
+定义方法 校验单条决策，纯函数，接收（载荷 为 任意，白名单果 为 字典<文本, 任意>，自指错误码 为 文本，允许组合 为 布尔），返回 字典<文本, 任意>
+  如果 type.of(载荷) 不是 "map" 则
+    返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "INVALID_DECISION_PAYLOAD", "reason": "规划决策载荷必须为字典对象 (type=" 拼上 type.of(载荷) 拼上 ")"}
+  如果 map.has(载荷, "implicit_fallback") 等于 真 且 载荷["implicit_fallback"] 等于 真 则
+    返回 {"allowed": 假, "action": "REFUSE", "code": "IMPLICIT_FALLBACK_FORBIDDEN", "reason": "严禁隐式兜底选择默认物体或默认动作，已零动作硬拦截"}
+  如果 map.has(载荷, "decision") 等于 假 则
+    返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "INVALID_DECISION_PAYLOAD", "reason": "规划决策缺少必填字段 decision"}
+  设 动验 为 校验短标识文本(载荷["decision"], 32)
+  如果 动验["ok"] 等于 假 则
+    返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "INVALID_DECISION_PAYLOAD", "reason": "decision 必须为非空字符串 (type=" 拼上 转文本(动验["type"]) 拼上 ")"}
+  设 动作 为 str.upper(转文本(动验["val"]))
+  如果 动作 等于 "ESTOP" 则
+    返回 {"allowed": 假, "action": "ESTOP", "code": "ESTOP_PREEMPT", "reason": "决策门禁收到显式急停指令，已零动作中止"}
+  如果 动作 等于 "REFUSE" 则
+    返回 {"allowed": 假, "action": "REFUSE", "code": "PLANNER_REFUSED", "reason": "规划器显式拒绝该指令，零动作返回"}
+  如果 动作 等于 "CLARIFY" 或 动作 等于 "CLARIFY_REQUIRED" 则
+    返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "PLANNER_CLARIFY_REQUIRED", "reason": "指令存在歧义或信息不足，等待人类澄清（零动作）"}
+  如果 动作 等于 "HOLD_NO_OP" 则
+    返回 {"allowed": 真, "action": "HOLD_NO_OP", "code": "HOLD_NO_OP", "reason": "显式保持不动指令（零动作放行）"}
+  如果 动作 不是 "EXECUTE" 且 动作 不是 "REUSE" 且 动作 不是 "SYNTHESIZE" 且 动作 不是 "COMPOSE" 则
+    返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "INVALID_DECISION_PAYLOAD", "reason": "不支持的决策动作类型: " 拼上 动作}
+  如果 动作 等于 "COMPOSE" 且 允许组合 等于 假 则
+    返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "INVALID_DECISION_PAYLOAD", "reason": "子步骤不允许嵌套 COMPOSE"}
+  设 实果 为 校验实体约束(载荷, 白名单果, 自指错误码)
+  如果 实果["ok"] 等于 假 则
+    返回 {"allowed": 假, "action": 实果["action"], "code": 实果["code"], "reason": 实果["reason"]}
+  返回 {"allowed": 真, "action": 动作, "code": "ALLOW_" 拼上 动作, "reason": "DECISION_VERIFIED"}
+
+// 2. 完整结构化决策门禁入口（支持原子预审 COMPOSE 外层实体 + 全部 1..=64 子步骤）
+定义方法 校验结构化决策，纯函数，关键规则，接收（决策载荷 为 任意，白名单 为 任意，自指错误码 为 文本 默认 "SELF_TARGET_CONFLICT"），返回 字典<文本, 任意>
+  设 白名单果 为 校验实体白名单(白名单)
+  如果 白名单果["ok"] 等于 假 则
+    返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "ADAPTER_CONTRACT_VIOLATION", "reason": 白名单果["error"]}
+  设 顶果 为 校验单条决策(决策载荷, 白名单果, 自指错误码, 真)
+  如果 顶果["allowed"] 等于 假 或 顶果["action"] 不是 "COMPOSE" 则
+    返回 顶果
+  // COMPOSE 原子前审：强制校验 steps 列表（1..=64 步），任一子步骤不合规则整单零动作拒收
+  如果 map.has(决策载荷, "steps") 等于 假 或 type.of(决策载荷["steps"]) 不是 "list" 则
+    返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "INVALID_DECISION_PAYLOAD", "reason": "COMPOSE 决策必须包含非空 steps 列表"}
+  设 步们 为 决策载荷["steps"]
+  设 步数 为 list.len(步们)
+  如果 步数 低于 1 或 步数 超过 64 则
+    返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "INVALID_DECISION_PAYLOAD", "reason": "COMPOSE 步数必须在 1..=64 范围内 (got=" 拼上 转文本(步数) 拼上 ")"}
+  可变 序(整数) 为 0
+  当 序 低于 步数 时
+    设 步果 为 校验单条决策(步们[序], 白名单果, 自指错误码, 假)
+    如果 步果["allowed"] 等于 假 则
+      返回 {
+        "allowed": 假,
+        "action": 步果["action"],
+        "code": 步果["code"],
+        "reason": "COMPOSE 第 " 拼上 转文本(序 加上 1) 拼上 " 步校验失败: " 拼上 转文本(步果["reason"])
+      }
+    把 序 改为 序 加上 1
+  返回 {"allowed": 真, "action": "COMPOSE", "code": "ALLOW_COMPOSE", "step_count": 步数, "reason": "COMPOSE_ATOMIC_VERIFIED"}
+
+测试 校验决策契约门禁核心不变量
+  // 1) 非法白名单（布尔/整数/非字符串项）一律结构化返回 ADAPTER_CONTRACT_VIOLATION
+  设 坏白1 为 校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "a"}, 假)
+  设 坏白2 为 校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "a"}, 7)
+  设 坏白3 为 校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "a"}, ["a", 99])
+  断言 坏白1["allowed"] 等于 假 且 坏白1["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "布尔假白名单必报契约违约"
+  断言 坏白2["allowed"] 等于 假 且 坏白2["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "整数白名单必报契约违约"
+  断言 坏白3["allowed"] 等于 假 且 坏白3["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "含非字符串项白名单必报契约违约"
+  // 2) 缺 decision / 隐式兜底 / 缺白名单 / 未知目标 / 自指冲突全部拦截
+  设 缺动 为 校验结构化决策({"target_id": "cup"}, ["cup"])
+  设 兜底 为 校验结构化决策({"decision": "REUSE", "implicit_fallback": 真}, ["cup"])
+  设 缺单 为 校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "cup"}, 空)
+  设 未知 为 校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "ghost"}, ["cup"])
+  设 自指 为 校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "CUP", "destination_entity_id": "cup"}, ["cup"])
+  断言 缺动["code"] 等于 "INVALID_DECISION_PAYLOAD"，说明 "缺少 decision 不允许隐式默认"
+  断言 兜底["code"] 等于 "IMPLICIT_FALLBACK_FORBIDDEN"，说明 "隐式兜底必须无条件拦截"
+  断言 缺单["code"] 等于 "ENTITY_WHITELIST_REQUIRED"，说明 "requires_target=true 缺少白名单必拦截"
+  断言 未知["code"] 等于 "TARGET_ENTITY_NOT_FOUND"，说明 "不在白名单内的幻觉目标必拦截"
+  断言 自指["code"] 等于 "SELF_TARGET_CONFLICT"，说明 "大小写不同的同一实体自指必拦截"
+  // 3) HOLD_NO_OP 保静放行 + COMPOSE 原子前审
+  设 保静 为 校验结构化决策({"decision": "HOLD_NO_OP"}, 空)
+  断言 保静["allowed"] 等于 真 且 保静["action"] 等于 "HOLD_NO_OP"，说明 "保持不动应显式放行"
+  设 坏组 为 校验结构化决策({"decision": "COMPOSE", "steps": [{"decision": "REUSE", "target_id": "a"}, {"decision": "REUSE", "requires_target": 真, "target_id": "missing"}]}, ["a", "b"])
+  断言 坏组["allowed"] 等于 假 且 坏组["code"] 等于 "TARGET_ENTITY_NOT_FOUND"，说明 "COMPOSE 末步越界必须整单原子拦截"
+  设 好组 为 校验结构化决策({"decision": "COMPOSE", "steps": [{"decision": "REUSE", "requires_target": 真, "target_id": "a"}, {"decision": "REUSE", "requires_target": 真, "target_id": "b"}]}, ["a", "b"])
+  断言 好组["allowed"] 等于 真 且 好组["step_count"] 等于 2，说明 "合规 2 步 COMPOSE 应原子通过"

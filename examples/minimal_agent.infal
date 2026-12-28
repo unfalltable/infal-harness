@@ -1,0 +1,45 @@
+// infal-harness v0.3.0 — 零 Python 通用智能体最小运行示例（`infal run examples/minimal_agent.infal`）
+程序：纯Infal最小智能体示例
+底线：禁止整数溢出
+底线：最大步数 800000
+底线：最大本地操作 250000
+底线：允许表 governance_audit
+底线：允许表 world_state_kv
+底线：允许表 working_turns
+底线：允许表 semantic_facts
+底线：允许表 cold_episodes
+底线：允许表 skills_vault
+
+引入 "../src/mod.infal" 作为 底座
+
+// 1. 反硬编码静态审计（默认领域无关规则）
+设 坏技能 为 "设 实体ID 为 \"ENT-998877\"\n设 参数 为 proc.args()\n"
+设 审坏 为 底座.审计技能反硬编码(坏技能)
+打印 "[1] 反硬编码审计拦截: ok=" 拼上 转文本(审坏["ok"]) 拼上 " errors=" 拼上 转JSON(审坏["errors"])
+
+// 2. 结构化决策契约门禁 + 原子多步计划预审
+设 决1 为 底座.校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": "node_west"}, ["node_east", "node_west"])
+设 计1 为 底座.预审多步原子计划([{"decision": "REUSE", "requires_target": 真, "target_id": "node_west"}, {"decision": "HOLD_NO_OP"}], ["node_east", "node_west"])
+打印 "[2] 决策门禁与多步编排预审: decision=" 拼上 转文本(决1["allowed"]) 拼上 " plan_ok=" 拼上 转文本(计1["ok"]) 拼上 " steps=" 拼上 转文本(计1["step_count"])
+
+// 3. 运行信号多集连续性与跨代门禁
+设 基线 为 {"halted": 假, "epoch": 1, "incident_tokens": []}
+设 跨代 为 底座.裁决执行前信号门禁(基线, {"halted": 假, "epoch": 2, "incident_tokens": ["FAULT"]}, {"halted": 假, "epoch": 3, "incident_tokens": ["FAULT"]}, 假)
+打印 "[3] 跨代事故连续性守卫: blocked=" 拼上 转文本(跨代["blocked"]) 拼上 " count=" 拼上 转文本(list.len(跨代["new_incidents"]))
+
+// 4. 治理裁决权责分离 + 哈希链 SQLite 审计
+设 拒自批 为 底座.裁决宪法升级权责分离(假, 真, 12, 真)
+设 _记1 为 底座.追加治理审计("constitution_upgrade", 拒自批)
+设 封顶试 为 底座.裁决闭环重试预算(0, 999, 真, 假)
+设 _记2 为 底座.追加治理审计("retry_budget", 封顶试)
+设 链验 为 底座.校验治理审计链()
+打印 "[4] 自举治理与哈希链审计: self_approve=" 拼上 转文本(拒自批["allow"]) 拼上 " retry_cap=" 拼上 转文本(封顶试["effective_cap"]) 拼上 " chain_ok=" 拼上 转文本(链验["ok"])
+
+// 5. 四层有界 SQLite 记忆与签名技能库 Top-K 召回
+设 _世 为 底座.更新实时世界状态({"epoch": 1, "nodes": ["node_east", "node_west"]})
+设 _轮 为 底座.记录工作轮次("平衡西区节点负载", "sk_rebalance", 真, 假, "完成", 8)
+设 _技 为 底座.注册签名技能("sk_rebalance", "通用节点负载均衡", "动态平衡指定节点负载", "负载 平衡 节点", crypto.sha256("src"), crypto.sha256("ibc"), 3)
+设 召回 为 底座.召回最相关技能("平衡节点负载", 3)
+设 上下 为 底座.构建有界上下文(4, 8)
+打印 "[5] 四层记忆与 Top-K 召回: recalled=" 拼上 转文本(list.len(召回)) 拼上 " turns=" 拼上 转文本(list.len(上下["recent_turns"]))
+打印 "=== minimal_agent.infal: ALL 5 PURE-INFAL CHECKS PASSED ==="

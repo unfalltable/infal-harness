@@ -1,4 +1,4 @@
-name: Infal Harness CI
+name: Infal Harness CI (Pure Infal)
 
 on:
   push:
@@ -9,35 +9,45 @@ on:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12"]
 
     steps:
       - name: Checkout infal-harness
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
+      - name: Verify zero Python / Node.js files in repository
+        run: |
+          PY_COUNT=$(git ls-files '*.py' '*.js' '*.ts' | wc -l)
+          echo "Tracked Python/JS/TS files: $PY_COUNT"
+          test "$PY_COUNT" -eq 0
 
-      - name: Download official Infal v0.60.0 Linux binary
+      - name: Download official Infal Linux binary
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -fSL "https://github.com/unfalltable/infal/releases/download/v0.60.0/infal-v0.60.0-linux-x86_64" -o "$HOME/.local/bin/infal"
+          curl -fSL "https://github.com/unfalltable/infal/releases/download/v0.60.1/infal-v0.60.1-linux-x86_64" -o "$HOME/.local/bin/infal" \
+            || curl -fSL "https://github.com/unfalltable/infal/releases/download/v0.60.0/infal-v0.60.0-linux-x86_64" -o "$HOME/.local/bin/infal"
           chmod +x "$HOME/.local/bin/infal"
           "$HOME/.local/bin/infal" --version
-          echo "INFAL_BIN=$HOME/.local/bin/infal" >> "$GITHUB_ENV"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Install infal-harness (zero third-party deps)
+      - name: Static check all pure-Infal modules (types, effects, taint, bounded symbolic proof)
         run: |
-          python -m pip install --no-deps --no-build-isolation -e . || true
+          for f in src/*.infal examples/*.infal tests/*.infal; do
+            echo "Checking $f"
+            infal check "$f" --no-ai
+          done
 
-      - name: Run full harness verification suite (H01-H17)
+      - name: Run full pure-Infal test & property verification suite
         run: |
-          python tests/test_infal_harness.py
+          infal test tests/test_harness.infal --no-ai
 
-      - name: Run general-purpose minimal agent example
+      - name: Run zero-Python minimal agent showcase
         run: |
-          python examples/minimal_agent.py
+          mkdir -p /tmp/infal-harness-run
+          (cd /tmp/infal-harness-run && infal run "$GITHUB_WORKSPACE/examples/minimal_agent.infal" --no-ai)
+
+      - name: Ed25519 sign and 12/12 MIT TCB audit of microservice entrypoint
+        run: |
+          mkdir -p /tmp/infal-harness-sign
+          infal keygen --out /tmp/infal-harness-sign/ci
+          infal sign src/server.infal --key /tmp/infal-harness-sign/ci.key --out /tmp/infal-harness-sign/server.ibc.json --no-ai
+          infal verify /tmp/infal-harness-sign/server.ibc.json --tcb-audit

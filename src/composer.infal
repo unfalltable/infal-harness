@@ -1,0 +1,89 @@
+// infal-harness v0.3.0 — 纯 Infal 多步原子计划编排门禁模块（零 Python、步前取消零漏放）
+模块：多步原子计划编排
+底线：禁止整数溢出
+底线：最大步数 600000
+底线：最大本地操作 200000
+
+引入 "./decision_gate.infal" 作为 决策门禁
+引入 "./signal_guard.infal" 作为 信号守卫
+
+导出 预审多步原子计划, 核验步前执行门禁
+
+// 1. 多步原子计划全量预审（执行第 1 步前，原子核验 1..=64 步 decision 非空字符串 + 实体白名单 + 防自指冲突）
+定义方法 预审多步原子计划，纯函数，关键规则，接收（步骤们 为 任意，白名单 为 任意，自指错误码 为 文本 默认 "SELF_TARGET_CONFLICT"），返回 字典<文本, 任意>
+  如果 type.of(步骤们) 不是 "list" 则
+    返回 {"ok": 假, "blocked": 真, "error_code": "INVALID_DECISION_PAYLOAD", "error": "steps 必须为步骤字典列表"}
+  设 总步数 为 list.len(步骤们)
+  如果 总步数 低于 1 则
+    返回 {"ok": 假, "blocked": 真, "error_code": "EMPTY_COMPOSE_PLAN", "error": "COMPOSE 计划不可为空"}
+  如果 总步数 超过 64 则
+    返回 {"ok": 假, "blocked": 真, "error_code": "INVALID_DECISION_PAYLOAD", "error": "COMPOSE 计划步数超过 64 步安全上限"}
+  设 组合载荷 为 {"decision": "COMPOSE", "steps": 步骤们}
+  设 判 为 决策门禁.校验结构化决策(组合载荷, 白名单, 自指错误码)
+  如果 判["allowed"] 等于 假 则
+    返回 {
+      "ok": 假,
+      "blocked": 真,
+      "runtime_estop_triggered": 判["action"] 等于 "ESTOP" 或 判["code"] 等于 "ADAPTER_CONTRACT_VIOLATION",
+      "error_code": 判["code"],
+      "error": 判["reason"],
+      "step_count": 总步数
+    }
+  // 标记 HOLD_NO_OP 步骤索引（供编排器按步零动作放行）
+  可变 保静步(列表<整数>) 为 []
+  可变 序(整数) 为 0
+  当 序 低于 总步数 时
+    设 步 为 步骤们[序]
+    如果 type.of(步) 等于 "map" 且 map.has(步, "decision") 等于 真 且 str.upper(str.trim(转文本(步["decision"]))) 等于 "HOLD_NO_OP" 则
+      把 保静步 改为 list.concat(保静步, [序])
+    把 序 改为 序 加上 1
+  返回 {"ok": 真, "blocked": 假, "error_code": "", "step_count": 总步数, "hold_step_indices": 保静步}
+
+// 2. 单步调用执行器前的最终门禁核验（合并抢占取消代次 + 实时运行信号 + 步级 HOLD_NO_OP）
+//    必须在完成信号采样、世界状态读取和参数解析之后、真正下发执行之前调用，杜绝末步取消仍执行！
+定义方法 核验步前执行门禁，纯函数，关键规则，接收（期望代次 为 整数，当前代次 为 整数，已取消标志 为 布尔，基线信号 为 任意，步前信号 为 任意，是否保静步 为 布尔，事故错误码 为 文本 默认 "CRITICAL_INCIDENT_DETECTED"），返回 字典<文本, 任意>
+  设 抢占取消 为 已取消标志 或 (当前代次 不是 期望代次)
+  如果 抢占取消 等于 真 则
+    返回 {
+      "allow_exec": 假,
+      "hold_no_op": 假,
+      "blocked": 真,
+      "runtime_estop_triggered": 真,
+      "error_code": "ABORT_ESTOP_ACTIVE",
+      "error": "ABORT_ESTOP_ACTIVE: 执行器启动前最终复检捕获抢占取消信号，已零执行中止"
+    }
+  如果 type.of(步前信号) 不是 "null" 则
+    设 信号判 为 信号守卫.裁决执行前信号门禁(基线信号, 步前信号, 步前信号, 假, 事故错误码)
+    如果 信号判["ok"] 等于 假 则
+      返回 {
+        "allow_exec": 假,
+        "hold_no_op": 假,
+        "blocked": 真,
+        "runtime_estop_triggered": 真,
+        "error_code": 信号判["error_code"],
+        "error": 信号判["error"],
+        "new_incidents": 信号判["new_incidents"],
+        "epoch_changed": 信号判["epoch_changed"]
+      }
+  如果 是否保静步 等于 真 则
+    返回 {"allow_exec": 假, "hold_no_op": 真, "blocked": 假, "runtime_estop_triggered": 假, "error_code": "HOLD_NO_OP", "error": ""}
+  返回 {"allow_exec": 真, "hold_no_op": 假, "blocked": 假, "runtime_estop_triggered": 假, "error_code": "", "error": ""}
+
+测试 校验多步计划原子预审与执行前最终取消门禁
+  // 1) 显式空串 decision 与非字符串 decision 整单拒绝
+  设 空动 为 预审多步原子计划([{"decision": "", "skill_id": "s1"}], ["a"])
+  设 非串 为 预审多步原子计划([{"decision": 0, "skill_id": "s1"}], ["a"])
+  断言 空动["ok"] 等于 假 且 空动["error_code"] 等于 "INVALID_DECISION_PAYLOAD"，说明 "空字符串动作必须整单拒绝"
+  断言 非串["ok"] 等于 假 且 非串["error_code"] 等于 "INVALID_DECISION_PAYLOAD"，说明 "非字符串动作必须整单拒绝"
+  // 2) 非法白名单返回结构化 ADAPTER_CONTRACT_VIOLATION
+  设 坏单 为 预审多步原子计划([{"decision": "REUSE", "requires_target": 真, "target_id": "a"}], 假)
+  断言 坏单["ok"] 等于 假 且 坏单["error_code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "非法白名单必须返回结构化违约"
+  // 3) 合法 2 步计划含 HOLD_NO_OP 标记正确
+  设 好计 为 预审多步原子计划([{"decision": "REUSE", "requires_target": 真, "target_id": "a"}, {"decision": "HOLD_NO_OP"}], ["a", "b"])
+  断言 好计["ok"] 等于 真 且 list.len(好计["hold_step_indices"]) 等于 1 且 好计["hold_step_indices"][0] 等于 1，说明 "合法多步计划应识别第 2 步为 HOLD_NO_OP"
+  // 4) 执行前代次变化（抢占取消）立即拦截零执行
+  设 取消判 为 核验步前执行门禁(1, 2, 假, {"halted": 假, "epoch": 1}, {"halted": 假, "epoch": 1}, 假)
+  断言 取消判["allow_exec"] 等于 假 且 取消判["error_code"] 等于 "ABORT_ESTOP_ACTIVE"，说明 "代次变化必须触发最终取消阻断"
+  // 5) 步前新增事故立即拦截
+  设 事故判 为 核验步前执行门禁(1, 1, 假, {"halted": 假, "epoch": 1, "incident_tokens": []}, {"halted": 假, "epoch": 1, "incident_tokens": ["FAULT"]}, 假)
+  断言 事故判["allow_exec"] 等于 假 且 事故判["error_code"] 等于 "CRITICAL_INCIDENT_DETECTED"，说明 "步前新增事故必须阻断执行"
