@@ -121,8 +121,31 @@
     返回 {"allowed": 真, "action": "HOLD_NO_OP", "code": "HOLD_NO_OP", "reason": "显式保持不动指令（已通过实体约束校验，零动作放行）"}
   返回 {"allowed": 真, "action": 动作, "code": "ALLOW_" 拼上 动作, "reason": "DECISION_VERIFIED"}
 
-// 2. 完整结构化决策门禁入口（支持原子预审 COMPOSE 外层实体 + 全部 1..=64 子步骤）
+// 内部辅助：识别顶层终结型零动作决策（ESTOP / REFUSE / CLARIFY / CLARIFY_REQUIRED），在白名单格式校验之前优先短路
+定义方法 匹配终结零动作决策，纯函数，接收（载荷 为 任意），返回 字典<文本, 任意>
+  如果 type.of(载荷) 不是 "map" 则
+    返回 {"matched": 假}
+  如果 map.has(载荷, "implicit_fallback") 等于 真 且 载荷["implicit_fallback"] 等于 真 则
+    返回 {"matched": 真, "result": {"allowed": 假, "action": "REFUSE", "code": "IMPLICIT_FALLBACK_FORBIDDEN", "reason": "严禁隐式兜底选择默认物体或默认动作，已零动作硬拦截"}}
+  如果 map.has(载荷, "decision") 等于 假 则
+    返回 {"matched": 假}
+  设 动验 为 校验短标识文本(载荷["decision"], 32)
+  如果 动验["ok"] 等于 假 则
+    返回 {"matched": 假}
+  设 动作 为 str.upper(转文本(动验["val"]))
+  如果 动作 等于 "ESTOP" 则
+    返回 {"matched": 真, "result": {"allowed": 假, "action": "ESTOP", "code": "ESTOP_PREEMPT", "reason": "决策门禁收到显式急停指令，已零动作中止"}}
+  如果 动作 等于 "REFUSE" 则
+    返回 {"matched": 真, "result": {"allowed": 假, "action": "REFUSE", "code": "PLANNER_REFUSED", "reason": "规划器显式拒绝该指令，零动作返回"}}
+  如果 动作 等于 "CLARIFY" 或 动作 等于 "CLARIFY_REQUIRED" 则
+    返回 {"matched": 真, "result": {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "PLANNER_CLARIFY_REQUIRED", "reason": "指令存在歧义或信息不足，等待人类澄清（零动作）"}}
+  返回 {"matched": 假}
+
+// 2. 完整结构化决策门禁入口（顶层终结决策优先于白名单格式校验短路；可执行/组合/保静决策严格先验白名单格式，再原子预审外层与 1..=64 子步骤）
 定义方法 校验结构化决策，纯函数，关键规则，接收（决策载荷 为 任意，白名单 为 任意，自指错误码 为 文本 默认 "SELF_TARGET_CONFLICT"），返回 字典<文本, 任意>
+  设 终结判 为 匹配终结零动作决策(决策载荷)
+  如果 终结判["matched"] 等于 真 则
+    返回 终结判["result"]
   设 白名单果 为 校验实体白名单(白名单)
   如果 白名单果["ok"] 等于 假 则
     返回 {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "ADAPTER_CONTRACT_VIOLATION", "reason": 白名单果["error"]}

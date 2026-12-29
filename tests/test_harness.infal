@@ -37,6 +37,10 @@
   断言 底座.校验结构化决策({"decision": "REUSE", "requires_target": 真}, 空)["code"] 等于 "ENTITY_WHITELIST_REQUIRED"，说明 "缺 target_id 且缺白名单必先报 ENTITY_WHITELIST_REQUIRED"
   断言 底座.校验结构化决策({"decision": "REUSE", "requires_target": 真, "target_id": ""}, 空)["code"] 等于 "ENTITY_WHITELIST_REQUIRED"，说明 "空 target_id 且缺白名单必先报 ENTITY_WHITELIST_REQUIRED"
   断言 底座.校验结构化决策({"decision": "REUSE", "destination_entity_id": ""}, 空)["code"] 等于 "ENTITY_WHITELIST_REQUIRED"，说明 "空 destination_entity_id 且缺白名单必先报 ENTITY_WHITELIST_REQUIRED"
+  // 1aa3 回归：顶层终止决策 ESTOP / REFUSE / CLARIFY 即使收到畸形或缺失白名单，也必须优先返回自身终结码
+  断言 底座.校验结构化决策({"decision": "ESTOP", "requires_target": 真, "target_id": "a"}, 假)["code"] 等于 "ESTOP_PREEMPT"，说明 "顶层 ESTOP 必须优先于畸形白名单短路"
+  断言 底座.校验结构化决策({"decision": "REFUSE", "requires_target": 真, "target_id": "a"}, 7)["code"] 等于 "PLANNER_REFUSED"，说明 "顶层 REFUSE 必须优先于畸形白名单短路"
+  断言 底座.校验结构化决策({"decision": "CLARIFY", "requires_target": 真, "target_id": "a"}, ["a", 123])["code"] 等于 "PLANNER_CLARIFY_REQUIRED"，说明 "顶层 CLARIFY 必须优先于畸形白名单短路"
 
 测试 H02_运行信号严格契约与跨代多集连续性门禁
   // 跨代 1+1 / 2+1 / 1+2 / 2+2 同名令牌精确计数
