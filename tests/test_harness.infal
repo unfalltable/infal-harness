@@ -111,6 +111,16 @@
   断言 底座.审计技能反硬编码("设 提示 为 \"公开\"\n打印 提示\n")["ok"] 等于 假，说明 "字符串字面量中出现公开不得绕过参数化审计"
   断言 底座.审计技能反硬编码("设 提示 为 \"proc.args()\"\n打印 提示\n")["ok"] 等于 假，说明 "字符串字面量中出现 proc.args() 不得绕过参数化审计"
   断言 底座.审计技能反硬编码("定义方法 执行，公开，接收（目标 为 文本），返回 文本\n  返回 目标\n")["ok"] 等于 真，说明 "真实公开方法声明必须放行"
+  // ReDoS 回归：>2KB 多步缩进参数化技能按行线性扫描必须通过，不得触发 Regex step budget exceeded
+  可变 长码(文本) 为 "设 参数 为 proc.args()\n"
+  可变 扩序(整数) 为 0
+  当 扩序 低于 40 时
+    把 长码 改为 长码 拼上 "  设 步_" 拼上 转文本(扩序) 拼上 " 为 宪法.安全动作(参数[0], 220, 100, 230, 0, 25)\n"
+    把 扩序 改为 扩序 加上 1
+  断言 底座.审计技能反硬编码(长码)["ok"] 等于 真，说明 ">2KB 长技能按行线性审计不得触发 ReDoS 步数上限"
+  // implicit_fallback 非布尔类型必须 Fail-Closed 返回 ADAPTER_CONTRACT_VIOLATION
+  断言 底座.校验结构化决策({"decision": "EXECUTE", "implicit_fallback": "true"}, ["a"])["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "字符串 implicit_fallback 必须报契约违例"
+  断言 底座.校验结构化决策({"decision": "EXECUTE", "implicit_fallback": 1}, ["a"])["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "整数 implicit_fallback 必须报契约违例"
   设 _r1 为 底座.注册签名技能("sk_clean_01", "安全调度任务", "动态调度指定目标", "调度 任务 目标", crypto.sha256(码), crypto.sha256(字), 3)
   断言 底座.校验技能防篡改("sk_clean_01", 码, 字)["ok"] 等于 真，说明 "原封摘要验签放行"
   断言 底座.校验技能防篡改("sk_clean_01", 码 拼上 " ", 字)["code"] 等于 "VAULT_TAMPER_DETECTED"，说明 "篡改源码立即报 VAULT_TAMPER_DETECTED"
