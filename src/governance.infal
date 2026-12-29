@@ -112,7 +112,7 @@
   捕获 _未建表
     返回 {"ok": 真, "count": 0, "head_id": 0, "head_hash": 创世}
 
-// 有界游标分页校验哈希链：单次最多校验 50 条（严格有界 O(1) 步数；可选传入 上界编号=summary.head_id 锁定并发快照区间）
+// 有界游标分页校验哈希链：单语句原子快照读取总数/锚点前链/本页行（消除空页二次查 COUNT 的并发漂移），单次上限 50 条
 定义方法 校验治理审计链，只读，接收（起始编号 为 整数 默认 0，页大小 为 整数 默认 50，期望前链入参 为 文本 默认 ""，上界编号 为 整数 默认 0），返回 字典<文本, 任意>
   设 创世哈希 为 "0000000000000000000000000000000000000000000000000000000000000000"
   可变 起点(整数) 为 起始编号
@@ -126,38 +126,39 @@
   可变 上界(整数) 为 上界编号
   如果 上界 低于 0 则
     把 上界 改为 0
-  可变 总数(整数) 为 0
-  可变 行们(列表<字典<文本, 任意>>) 为 []
+  可变 原行们(列表<字典<文本, 任意>>) 为 []
   尝试
     如果 上界 超过 0 则
-      把 行们 改为 查数据("SELECT (SELECT COUNT(*) FROM governance_audit WHERE id <= ?) AS cnt, id, ts_ms, action, verdict_json, prev_hash, entry_hash FROM governance_audit WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?", [上界, 起点, 上界, 页限 加上 1])
-      如果 list.len(行们) 超过 0 则
-        把 总数 改为 转整数(净化(转文本(行们[0]["cnt"])))
-      否则
-        设 计行上 为 查数据("SELECT COUNT(*) AS cnt FROM governance_audit WHERE id <= ?", [上界])
-        把 总数 改为 转整数(净化(转文本(计行上[0]["cnt"])))
+      把 原行们 改为 查数据("SELECT (SELECT COUNT(*) FROM governance_audit WHERE id <= ?) AS cnt, (SELECT entry_hash FROM governance_audit WHERE id <= ? ORDER BY id DESC LIMIT 1) AS anchor_hash, a.id, a.ts_ms, a.action, a.verdict_json, a.prev_hash, a.entry_hash FROM (SELECT 1 AS seed) AS _s LEFT JOIN (SELECT id, ts_ms, action, verdict_json, prev_hash, entry_hash FROM governance_audit WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?) AS a ON 1 = 1 ORDER BY a.id ASC", [上界, 起点, 起点, 上界, 页限 加上 1])
     否则
-      把 行们 改为 查数据("SELECT (SELECT COUNT(*) FROM governance_audit) AS cnt, id, ts_ms, action, verdict_json, prev_hash, entry_hash FROM governance_audit WHERE id > ? ORDER BY id ASC LIMIT ?", [起点, 页限 加上 1])
-      如果 list.len(行们) 超过 0 则
-        把 总数 改为 转整数(净化(转文本(行们[0]["cnt"])))
-      否则
-        设 计行 为 查数据("SELECT COUNT(*) AS cnt FROM governance_audit", [])
-        把 总数 改为 转整数(净化(转文本(计行[0]["cnt"])))
+      把 原行们 改为 查数据("SELECT (SELECT COUNT(*) FROM governance_audit) AS cnt, (SELECT entry_hash FROM governance_audit WHERE id <= ? ORDER BY id DESC LIMIT 1) AS anchor_hash, a.id, a.ts_ms, a.action, a.verdict_json, a.prev_hash, a.entry_hash FROM (SELECT 1 AS seed) AS _s LEFT JOIN (SELECT id, ts_ms, action, verdict_json, prev_hash, entry_hash FROM governance_audit WHERE id > ? ORDER BY id ASC LIMIT ?) AS a ON 1 = 1 ORDER BY a.id ASC", [起点, 起点, 页限 加上 1])
   捕获 _未建表
     返回 {"ok": 真, "code": "AUDIT_CHAIN_INTACT", "count": 0, "total_count": 0, "checked": 0, "has_more": 假, "next_after_id": 0, "next_prev_hash": 创世哈希, "head_hash": 创世哈希}
+  如果 list.len(原行们) 等于 0 则
+    返回 {"ok": 真, "code": "AUDIT_CHAIN_INTACT", "count": 0, "total_count": 0, "checked": 0, "has_more": 假, "next_after_id": 起点, "next_prev_hash": 创世哈希, "head_hash": 创世哈希}
+  设 首行 为 原行们[0]
+  设 总数 为 转整数(净化(转文本(首行["cnt"])))
+  可变 期望前链(文本) 为 创世哈希
+  设 洁入前 为 净化(str.trim(期望前链入参))
+  设 锚原 为 净化(首行["anchor_hash"])
+  如果 str.len(洁入前) 超过 0 则
+    把 期望前链 改为 洁入前
+  否则 如果 起点 超过 0 且 type.of(锚原) 等于 "str" 则
+    设 锚哈 为 str.trim(转文本(锚原))
+    如果 str.len(锚哈) 超过 0 则
+      把 期望前链 改为 锚哈
+  可变 行们(列表<字典<文本, 任意>>) 为 []
+  可变 滤序(整数) 为 0
+  当 滤序 低于 list.len(原行们) 时
+    设 洁行号 为 净化(原行们[滤序]["id"])
+    如果 type.of(洁行号) 不是 "null" 则
+      向 行们 追加 原行们[滤序]
+    把 滤序 改为 滤序 加上 1
   可变 有下一页(布尔) 为 假
   可变 本页数(整数) 为 list.len(行们)
   如果 本页数 超过 页限 则
     把 有下一页 改为 真
     把 本页数 改为 页限
-  可变 期望前链(文本) 为 创世哈希
-  设 洁入前 为 净化(str.trim(期望前链入参))
-  如果 str.len(洁入前) 超过 0 则
-    把 期望前链 改为 洁入前
-  否则 如果 起点 超过 0 则
-    设 前行们 为 查数据("SELECT entry_hash FROM governance_audit WHERE id <= ? ORDER BY id DESC LIMIT 1", [起点])
-    如果 list.len(前行们) 超过 0 则
-      把 期望前链 改为 净化(转文本(前行们[0]["entry_hash"]))
   可变 末编号(整数) 为 起点
   可变 序(整数) 为 0
   当 序 低于 本页数 时
