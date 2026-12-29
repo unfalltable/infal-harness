@@ -41,7 +41,7 @@ Any input violating these contracts returns a structured rejection object (`ADAP
 ### 2.2 `DecisionGate` Contract (`src/decision_gate.infal`)
 - `decision` is strictly required (no implicit default).
 - `implicit_fallback: true` is unconditionally rejected (`IMPLICIT_FALLBACK_FORBIDDEN`).
-- When `requires_target: true` or `destination_entity_id` is provided (including on `HOLD_NO_OP` and inside `COMPOSE` steps), `valid_entity_ids` MUST be a list of non-empty strings (`<= 128` chars each); otherwise `ENTITY_WHITELIST_REQUIRED` or `ADAPTER_CONTRACT_VIOLATION`.
+- When `requires_target: true` or `destination_entity_id` is provided (including on `HOLD_NO_OP` and inside `COMPOSE` steps), `valid_entity_ids` MUST be a list of non-empty strings (`<= 128` chars each): omitting `valid_entity_ids` or passing `null` returns `ENTITY_WHITELIST_REQUIRED`; passing a non-list or malformed item returns `ADAPTER_CONTRACT_VIOLATION`; passing an empty list `[]` represents an empty observed world and rejects any target/destination with `TARGET_ENTITY_NOT_FOUND` / `DESTINATION_ENTITY_NOT_FOUND` (zero action in all cases).
 - Top-level `COMPOSE` validates both outer entity constraints and every inner step atomically before execution.
 
 ### 2.3 Audit Ledger Contract (`src/governance.infal`, `src/server.infal`)

@@ -47,14 +47,14 @@ flowchart TB
 
 | File | Responsibility | Key Exports |
 |---|---|---|
-| [`src/decision_gate.infal`](src/decision_gate.infal) | Structured planner decision gate (Fail-Closed on missing `decision`, `implicit_fallback`, missing/invalid entity whitelist, self-target conflict, outer+inner `COMPOSE` validation) | `校验结构化决策`, `归一化实体白名单` |
-| [`src/signal_guard.infal`](src/signal_guard.infal) | Strict `RuntimeSignal` validator + multiset diff + Phase-0 transient & cross-epoch continuity gate | `校验并规范运行信号`, `裁决执行前信号门禁`, `裁决执行后信号门禁` |
+| [`src/decision_gate.infal`](src/decision_gate.infal) | Structured planner decision gate (Fail-Closed on missing `decision`, `implicit_fallback`, missing/invalid entity whitelist, self-target conflict, outer+inner `COMPOSE` validation) | `校验结构化决策`, `校验实体白名单` |
+| [`src/signal_guard.infal`](src/signal_guard.infal) | Strict `RuntimeSignal` validator + multiset diff + Phase-0 transient & cross-epoch continuity gate | `校验运行信号`, `裁决执行前信号门禁`, `裁决执行后信号门禁` |
 | [`src/composer.infal`](src/composer.infal) | Atomic multi-step plan pre-validation + final pre-execution cancel/generation/signal gate | `预审多步原子计划`, `核验步前执行门禁` |
-| [`src/governance.infal`](src/governance.infal) | Separation-of-powers adjudication (constitution upgrade, skill distillation, retry ceiling ≤ 3, autonomous promotion) + SHA-256 hash-chained SQLite audit | `裁决宪法升级权责分离`, `裁决闭环重试预算`, `追加治理审计`, `校验治理审计链` |
-| [`src/memory_store.infal`](src/memory_store.infal) | 4-tier bounded SQLite WAL memory (Tier-0 live state, Tier-1 sliding window turns, Tier-2 semantic facts, Tier-3 isolated cold episodes) | `更新实时世界状态`, `记录工作轮次`, `写入语义事实`, `记录冷情景日志`, `构建有界上下文` |
-| [`src/skill_vault.infal`](src/skill_vault.infal) | Domain-neutral anti-hardcoding static auditor + pluggable custom regexes + SHA-256 tamper verification + CJK bigram Top-K recall + constitution cascade invalidation | `审计技能反硬编码`, `注册签名技能`, `校验技能防篡改`, `召回最相关技能`, `级联标废受影响技能` |
+| [`src/governance.infal`](src/governance.infal) | Separation-of-powers adjudication (constitution upgrade, skill distillation, retry ceiling ≤ 3, autonomous promotion) + SHA-256 hash-chained SQLite audit | `裁决宪法升级权责分离`, `裁决闭环重试预算`, `追加治理审计`, `查询治理审计摘要`, `校验治理审计链` |
+| [`src/memory_store.infal`](src/memory_store.infal) | 4-tier bounded SQLite WAL memory (Tier-0 live state, Tier-1 sliding window turns, Tier-2 semantic facts, Tier-3 isolated cold episodes) | `更新实时世界状态`, `记录工作轮次`, `保存语义事实`, `记录冷情景日志`, `构建有界上下文` |
+| [`src/skill_vault.infal`](src/skill_vault.infal) | Domain-neutral anti-hardcoding static auditor + pluggable custom regexes + SHA-256 tamper verification + CJK bigram Top-K recall + constitution cascade invalidation | `审计技能反硬编码`, `注册签名技能`, `校验技能防篡改`, `召回最相关技能`, `标废全部旧技能` |
 | [`src/mod.infal`](src/mod.infal) | Unified module re-export barrel for `.infal` imports (`引入 ".../src/mod.infal" 作为 底座`) | All core harness functions |
-| [`src/server.infal`](src/server.infal) | Native `infal serve` microservice exposing 13 HTTP JSON endpoints (with strict `只读` GET endpoints and boundary `净化(...)` sanitization) | `validate_decision`, `check_pre_signal`, `check_post_signal`, `precheck_plan`, `step_gate`, `decide_retry`, `decide_upgrade`, `verify_audit_chain`, `record_turn`, `bounded_context`, `audit_skill`, `register_skill`, `recall_skills` |
+| [`src/server.infal`](src/server.infal) | Native `infal serve` microservice exposing 14 HTTP JSON endpoints (with strict `只读` GET endpoints and boundary `净化(...)` sanitization) | `validate_decision`, `check_pre_signal`, `check_post_signal`, `precheck_plan`, `step_gate`, `decide_retry`, `decide_upgrade`, `audit_summary`, `verify_audit_chain`, `record_turn`, `bounded_context`, `audit_skill`, `register_skill`, `recall_skills` |
 
 ---
 
@@ -89,7 +89,7 @@ infal verify server.ibc.json --tcb-audit
 infal serve src/server.infal --port 4350 --workers 2
 ```
 
-All 13 endpoints are immediately available at `http://127.0.0.1:4350/api/<endpoint>` with persistent SQLite WAL storage and `/_infal/health` health inspection.
+All 14 endpoints are immediately available at `http://127.0.0.1:4350/api/<endpoint>` with persistent SQLite WAL storage and `/_infal/health` health inspection.
 
 ### 5. Import Directly from Any `.infal` Application
 
