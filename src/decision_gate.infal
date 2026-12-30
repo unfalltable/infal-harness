@@ -124,15 +124,12 @@
     返回 {"allowed": 真, "action": "HOLD_NO_OP", "code": "HOLD_NO_OP", "reason": "显式保持不动指令（已通过实体约束校验，零动作放行）"}
   返回 {"allowed": 真, "action": 动作, "code": "ALLOW_" 拼上 动作, "reason": "DECISION_VERIFIED"}
 
-// 内部辅助：识别顶层终结型零动作决策（ESTOP / REFUSE / CLARIFY / CLARIFY_REQUIRED），在白名单格式校验之前优先短路
+// 内部辅助：识别顶层终结型零动作决策（ESTOP / REFUSE / CLARIFY / CLARIFY_REQUIRED），在白名单格式与非布尔 implicit_fallback 校验之前优先短路（仅显式布尔 implicit_fallback === true 先于终结决策返回 IMPLICIT_FALLBACK_FORBIDDEN）
 定义方法 匹配终结零动作决策，纯函数，接收（载荷 为 任意），返回 字典<文本, 任意>
   如果 type.of(载荷) 不是 "map" 则
     返回 {"matched": 假}
-  如果 map.has(载荷, "implicit_fallback") 等于 真 则
-    如果 type.of(载荷["implicit_fallback"]) 不是 "bool" 则
-      返回 {"matched": 真, "result": {"allowed": 假, "action": "CLARIFY_REQUIRED", "code": "ADAPTER_CONTRACT_VIOLATION", "reason": "ADAPTER_CONTRACT_VIOLATION: implicit_fallback 必须为布尔值 (type=" 拼上 type.of(载荷["implicit_fallback"]) 拼上 ")"}}
-    如果 载荷["implicit_fallback"] 等于 真 则
-      返回 {"matched": 真, "result": {"allowed": 假, "action": "REFUSE", "code": "IMPLICIT_FALLBACK_FORBIDDEN", "reason": "严禁隐式兜底选择默认物体或默认动作，已零动作硬拦截"}}
+  如果 map.has(载荷, "implicit_fallback") 等于 真 且 type.of(载荷["implicit_fallback"]) 等于 "bool" 且 载荷["implicit_fallback"] 等于 真 则
+    返回 {"matched": 真, "result": {"allowed": 假, "action": "REFUSE", "code": "IMPLICIT_FALLBACK_FORBIDDEN", "reason": "严禁隐式兜底选择默认物体或默认动作，已零动作硬拦截"}}
   如果 map.has(载荷, "decision") 等于 假 则
     返回 {"matched": 假}
   设 动验 为 校验短标识文本(载荷["decision"], 32)

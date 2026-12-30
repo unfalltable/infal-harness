@@ -118,9 +118,13 @@
     把 长码 改为 长码 拼上 "  设 步_" 拼上 转文本(扩序) 拼上 " 为 宪法.安全动作(参数[0], 220, 100, 230, 0, 25)\n"
     把 扩序 改为 扩序 加上 1
   断言 底座.审计技能反硬编码(长码)["ok"] 等于 真，说明 ">2KB 长技能按行线性审计不得触发 ReDoS 步数上限"
-  // implicit_fallback 非布尔类型必须 Fail-Closed 返回 ADAPTER_CONTRACT_VIOLATION
-  断言 底座.校验结构化决策({"decision": "EXECUTE", "implicit_fallback": "true"}, ["a"])["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "字符串 implicit_fallback 必须报契约违例"
-  断言 底座.校验结构化决策({"decision": "EXECUTE", "implicit_fallback": 1}, ["a"])["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "整数 implicit_fallback 必须报契约违例"
+  // implicit_fallback 非布尔类型在非终结决策上必须 Fail-Closed 返回 ADAPTER_CONTRACT_VIOLATION，而在顶层终结决策（ESTOP/REFUSE/CLARIFY）上必须保留各自终止码
+  断言 底座.校验结构化决策({"decision": "EXECUTE", "implicit_fallback": "true"}, ["a"])["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "非终结决策的字符串 implicit_fallback 必须报契约违例"
+  断言 底座.校验结构化决策({"decision": "EXECUTE", "implicit_fallback": 1}, ["a"])["code"] 等于 "ADAPTER_CONTRACT_VIOLATION"，说明 "非终结决策的整数 implicit_fallback 必须报契约违例"
+  断言 底座.校验结构化决策({"decision": "ESTOP", "implicit_fallback": "true"}, "bad")["code"] 等于 "ESTOP_PREEMPT"，说明 "顶层 ESTOP 携带非布尔 implicit_fallback 必须优先保留 ESTOP_PREEMPT"
+  断言 底座.校验结构化决策({"decision": "REFUSE", "implicit_fallback": 1}, "bad")["code"] 等于 "PLANNER_REFUSED"，说明 "顶层 REFUSE 携带非布尔 implicit_fallback 必须优先保留 PLANNER_REFUSED"
+  断言 底座.校验结构化决策({"decision": "CLARIFY", "implicit_fallback": 空}, "bad")["code"] 等于 "PLANNER_CLARIFY_REQUIRED"，说明 "顶层 CLARIFY 携带非布尔 implicit_fallback 必须优先保留 PLANNER_CLARIFY_REQUIRED"
+  断言 底座.校验结构化决策({"decision": "ESTOP", "implicit_fallback": 真}, "bad")["code"] 等于 "IMPLICIT_FALLBACK_FORBIDDEN"，说明 "显式布尔 implicit_fallback=true 仍无条件拦截"
   设 _r1 为 底座.注册签名技能("sk_clean_01", "安全调度任务", "动态调度指定目标", "调度 任务 目标", crypto.sha256(码), crypto.sha256(字), 3)
   断言 底座.校验技能防篡改("sk_clean_01", 码, 字)["ok"] 等于 真，说明 "原封摘要验签放行"
   断言 底座.校验技能防篡改("sk_clean_01", 码 拼上 " ", 字)["code"] 等于 "VAULT_TAMPER_DETECTED"，说明 "篡改源码立即报 VAULT_TAMPER_DETECTED"
