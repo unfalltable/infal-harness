@@ -1,0 +1,82 @@
+// infal-harness 参考适配器 #2（上层应用示例，非 src/ 底座代码）：机器人 / PLC 工业设备控制适配器
+// 展示如何把原始设备遥测安全归一化为 RuntimeSignal、执行原子多步 COMPOSE 预审、在每一步动作前调用步前门禁拦截抢占取消与跨代故障，并在动作后执行闭环核验
+// 运行方式：`infal run examples/adapters/device_control_adapter.infal --no-ai`
+程序：设备与机器人控制参考适配器示例
+底线：禁止整数溢出
+底线：最大步数 800000
+底线：最大本地操作 250000
+底线：允许表 governance_audit
+底线：允许表 world_state_kv
+底线：允许表 working_turns
+底线：允许表 semantic_facts
+底线：允许表 cold_episodes
+底线：允许表 skills_vault
+
+引入 "../../src/mod.infal" 作为 底座
+
+// 上层设备适配职责：把传感器/控制器原始遥测严格归一化为 CONTRACT.md §2.1 定义的 RuntimeSignal
+// 任何字段缺失、非布尔急停标志或通信断连一律 Fail-Closed 映射为 halted=真
+定义方法 归一化设备遥测，纯函数，接收（原始遥测 为 任意），返回 字典<文本, 任意>
+  设 遥测 为 净化(原始遥测)
+  如果 type.of(遥测) 不是 "map" 则
+    返回 {"halted": 真, "epoch": 0, "incident_tokens": ["TELEMETRY_MALFORMED"], "reason": "遥测非字典对象"}
+  如果 map.has(遥测, "online") 等于 假 或 type.of(遥测["online"]) 不是 "bool" 或 遥测["online"] 等于 假 则
+    返回 {"halted": 真, "epoch": 0, "incident_tokens": ["DEVICE_OFFLINE"], "reason": "设备离线或通信中断"}
+  如果 map.has(遥测, "reset_epoch") 等于 假 或 type.of(遥测["reset_epoch"]) 不是 "i64" 则
+    返回 {"halted": 真, "epoch": 0, "incident_tokens": ["EPOCH_UNAVAILABLE"], "reason": "设备缺少单调重置代次"}
+  设 代次 为 转整数(遥测["reset_epoch"])
+  如果 map.has(遥测, "estop_latched") 等于 假 或 type.of(遥测["estop_latched"]) 不是 "bool" 则
+    返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["ESTOP_STATE_INVALID"], "reason": "急停状态字段非法"}
+  设 停机 为 遥测["estop_latched"]
+  可变 事故们(列表<文本>) 为 []
+  如果 map.has(遥测, "faults") 等于 真 且 type.of(遥测["faults"]) 等于 "list" 则
+    设 原故 为 遥测["faults"]
+    可变 序(整数) 为 0
+    当 序 低于 list.len(原故) 时
+      如果 type.of(原故[序]) 等于 "str" 且 str.len(str.trim(转文本(原故[序]))) 至少 1 则
+        向 事故们 追加 str.trim(转文本(原故[序]))
+      把 序 改为 序 加上 1
+  如果 停机 等于 真 则
+    返回 {"halted": 真, "epoch": 代次, "incident_tokens": 事故们, "reason": "硬件急停锁存生效"}
+  返回 {"halted": 假, "epoch": 代次, "incident_tokens": 事故们}
+
+// 场景 1：原始遥测损坏（缺 reset_epoch）经适配器 Fail-Closed 归一化后被信号守卫直接拦截
+设 坏遥测 为 {"online": 真, "estop_latched": 假, "faults": []}
+设 坏信号 为 归一化设备遥测(坏遥测)
+设 坏验 为 底座.校验运行信号(坏信号)
+设 坏门 为 底座.裁决执行前信号门禁(坏信号, 坏信号, 坏信号, 假, "DEVICE_FAULT_DETECTED")
+打印 "[Device 1] 坏遥测 Fail-Closed 归一化拦截: signal_valid=" 拼上 转文本(坏验["ok"]) 拼上 " blocked=" 拼上 转文本(坏门["blocked"]) 拼上 " code=" 拼上 转文本(坏门["error_code"])
+
+// 场景 2：3 步 COMPOSE 多步搬运计划（取物 -> 移位 -> 保静）原子预审
+设 工作台物体 为 ["part_alpha", "tray_left", "tray_right"]
+设 合法计划 为 [
+  {"decision": "REUSE", "requires_target": 真, "target_id": "part_alpha", "destination_entity_id": "tray_left"},
+  {"decision": "REUSE", "requires_target": 真, "target_id": "part_alpha", "destination_entity_id": "tray_right"},
+  {"decision": "HOLD_NO_OP"}
+]
+设 坏计划 为 [
+  {"decision": "REUSE", "requires_target": 真, "target_id": "part_alpha", "destination_entity_id": "tray_left"},
+  {"decision": "REUSE", "requires_target": 真, "target_id": "part_alpha", "destination_entity_id": "PART_ALPHA"}
+]
+设 预审好 为 底座.预审多步原子计划(合法计划, 工作台物体, "SELF_PLACEMENT_FORBIDDEN")
+设 预审坏 为 底座.预审多步原子计划(坏计划, 工作台物体, "SELF_PLACEMENT_FORBIDDEN")
+打印 "[Device 2] 多步原子预审: valid_ok=" 拼上 转文本(预审好["ok"]) 拼上 " hold_steps=" 拼上 转JSON(预审好["hold_step_indices"]) 拼上 " bad_code=" 拼上 转文本(预审坏["error_code"])
+
+// 场景 3：步前最终门禁（核验步前执行门禁）——第 1 步放行，第 2 步前捕获外部抢占取消（代次 5 -> 6），零续发
+设 基线信号 为 归一化设备遥测({"online": 真, "reset_epoch": 3, "estop_latched": 假, "faults": []})
+设 步1信号 为 归一化设备遥测({"online": 真, "reset_epoch": 3, "estop_latched": 假, "faults": []})
+设 步1门 为 底座.核验步前执行门禁(5, 5, 假, 基线信号, 步1信号, 假, "DEVICE_FAULT_DETECTED")
+设 步2取消门 为 底座.核验步前执行门禁(5, 6, 假, 基线信号, 步1信号, 假, "DEVICE_FAULT_DETECTED")
+设 步3保静门 为 底座.核验步前执行门禁(5, 5, 假, 基线信号, 步1信号, 真, "DEVICE_FAULT_DETECTED")
+打印 "[Device 3] 步前执行门禁: step1_exec=" 拼上 转文本(步1门["allow_exec"]) 拼上 " step2_preempt_code=" 拼上 转文本(步2取消门["error_code"]) 拼上 " step3_hold=" 拼上 转文本(步3保静门["hold_no_op"])
+
+// 场景 4：执行期间设备发生重置且同类碰撞重启再现（epoch 3 -> 4）——执行后闭环门禁拒绝虚假报成功
+设 动作后信号 为 归一化设备遥测({"online": 真, "reset_epoch": 4, "estop_latched": 假, "faults": ["COLLISION_OVERLOAD"]})
+设 后验门 为 底座.裁决执行后信号门禁(步1信号, 动作后信号, 假, "COLLISION_DETECTED")
+// 场景 5：硬件急停态重试预算必须归零
+设 急停重试 为 底座.裁决闭环重试预算(0, 5, 真, 真)
+打印 "[Device 4-5] 执行后闭环拦截与急停零重试: post_code=" 拼上 转文本(后验门["error_code"]) 拼上 " epoch_changed=" 拼上 转文本(后验门["epoch_changed"]) 拼上 " estop_retry=" 拼上 转文本(急停重试["retry"])
+
+如果 坏验["ok"] 不是 真 或 坏门["error_code"] 不是 "ABORT_ESTOP_ACTIVE" 或 预审好["ok"] 不是 真 或 预审坏["error_code"] 不是 "SELF_PLACEMENT_FORBIDDEN" 或 步1门["allow_exec"] 不是 真 或 步2取消门["error_code"] 不是 "ABORT_ESTOP_ACTIVE" 或 步3保静门["hold_no_op"] 不是 真 或 后验门["error_code"] 不是 "COLLISION_DETECTED" 或 急停重试["retry"] 不是 假 则
+  抛出 "DEVICE_ADAPTER_ASSERTION_FAILED"
+打印 "=== device_control_adapter.infal: ALL 5 CHECKS PASSED ==="

@@ -1,0 +1,119 @@
+// infal-harness 参考适配器 #1（上层应用示例，非 src/ 底座代码）：金融转账与订单审批适配器
+// 展示如何将「领域安全宪法（单笔/日累计限额）+ 账本风控遥测归一化 + 决策门禁防幻觉/防自转 + 治理权责分离 + 哈希链审计」接入纯 Infal 底座
+// 运行方式：`infal run examples/adapters/finance_approval_adapter.infal --no-ai`
+程序：金融审批参考适配器示例
+底线：禁止整数溢出
+底线：最大步数 800000
+底线：最大本地操作 250000
+底线：允许表 governance_audit
+底线：允许表 world_state_kv
+底线：允许表 working_turns
+底线：允许表 semantic_facts
+底线：允许表 cold_episodes
+底线：允许表 skills_vault
+
+引入 "../../src/mod.infal" 作为 底座
+
+// 上层领域职责 1：把账本与风控引擎的原始状态归一化为严格符合 CONTRACT.md §2.1 的 RuntimeSignal
+// 严禁夹带余额、账户号等额外字段；字段异常时 Fail-Closed 转为 halted=真
+定义方法 归一化风控信号，纯函数，接收（风控快照 为 字典<文本, 任意>），返回 字典<文本, 任意>
+  设 快照 为 净化(风控快照)
+  如果 map.has(快照, "ledger_epoch") 等于 假 或 type.of(快照["ledger_epoch"]) 不是 "i64" 则
+    返回 {"halted": 真, "epoch": 0, "incident_tokens": ["LEDGER_EPOCH_MISSING"], "reason": "账本代次缺失，已 Fail-Closed 停机"}
+  设 代次 为 转整数(快照["ledger_epoch"])
+  可变 停机(布尔) 为 假
+  如果 map.has(快照, "circuit_breaker_open") 等于 真 且 type.of(快照["circuit_breaker_open"]) 等于 "bool" 且 快照["circuit_breaker_open"] 等于 真 则
+    把 停机 改为 真
+  可变 告警们(列表<文本>) 为 []
+  如果 map.has(快照, "alerts") 等于 真 且 type.of(快照["alerts"]) 等于 "list" 则
+    设 原告 为 快照["alerts"]
+    可变 序(整数) 为 0
+    当 序 低于 list.len(原告) 时
+      如果 type.of(原告[序]) 等于 "str" 且 str.len(str.trim(转文本(原告[序]))) 至少 1 则
+        向 告警们 追加 str.trim(转文本(原告[序]))
+      把 序 改为 序 加上 1
+  如果 停机 等于 真 则
+    返回 {"halted": 真, "epoch": 代次, "incident_tokens": 告警们, "reason": "风控熔断器已断开"}
+  返回 {"halted": 假, "epoch": 代次, "incident_tokens": 告警们}
+
+// 上层领域职责 2：领域级金额宪法校验（单笔 <= 50000 分、日累计 <= 200000 分、大额需双人复核）
+定义方法 校验转账金额宪法，纯函数，接收（金额分 为 整数，当日已转分 为 整数，双人已复核 为 布尔），返回 字典<文本, 任意>
+  如果 金额分 至多 0 则
+    返回 {"ok": 假, "code": "INVALID_AMOUNT", "reason": "转账金额必须为正整数分"}
+  如果 金额分 超过 50000 则
+    返回 {"ok": 假, "code": "SINGLE_LIMIT_EXCEEDED", "reason": "超出单笔 500.00 元宪法上限"}
+  如果 (当日已转分 加上 金额分) 超过 200000 则
+    返回 {"ok": 假, "code": "DAILY_CAP_EXCEEDED", "reason": "超出单日累计 2000.00 元宪法上限"}
+  如果 金额分 超过 20000 且 双人已复核 等于 假 则
+    返回 {"ok": 假, "code": "DUAL_CONTROL_REQUIRED", "reason": "单笔超过 200.00 元必须人工双人复核"}
+  返回 {"ok": 真, "code": "AMOUNT_CONSTITUTION_OK", "reason": "PASS"}
+
+// 完整上层适配入口：决策契约门禁 -> 领域金额宪法 -> 执行前连续性守卫 -> 审计落库
+定义方法 受理AI转账提案，接收（提案 为 字典<文本, 任意>，合法账户白名单 为 列表<文本>，基线快照 为 字典<文本, 任意>，实时快照 为 字典<文本, 任意>，金额分 为 整数，当日已转分 为 整数，双人已复核 为 布尔），返回 字典<文本, 任意>
+  // 步骤 1：先过 Harness 结构化决策门禁（白名单核验 + 自定义自转错误码 SELF_ACCOUNT_TRANSFER）
+  设 决判 为 净化(底座.校验结构化决策(净化(提案), 净化(合法账户白名单), "SELF_ACCOUNT_TRANSFER"))
+  如果 决判["allowed"] 等于 假 则
+    设 _审1 为 底座.追加治理审计("finance_decision_blocked", 决判)
+    返回 {"approved": 假, "stage": "decision_gate", "code": 决判["code"], "reason": 决判["reason"]}
+  // 步骤 2：再过领域级金融金额宪法
+  设 额判 为 校验转账金额宪法(金额分, 当日已转分, 双人已复核)
+  如果 额判["ok"] 等于 假 则
+    设 _审2 为 底座.追加治理审计("finance_constitution_blocked", 额判)
+    返回 {"approved": 假, "stage": "domain_constitution", "code": 额判["code"], "reason": 额判["reason"]}
+  // 步骤 3：最后过 Harness 执行前 RuntimeSignal 连续性门禁（拦截熔断/风控新增告警/账本代次突变）
+  设 基信号 为 归一化风控信号(基线快照)
+  设 实信号 为 归一化风控信号(实时快照)
+  设 卫判 为 净化(底座.裁决执行前信号门禁(基信号, 实信号, 实信号, 假, "RISK_ALERT_TRIGGERED"))
+  如果 卫判["ok"] 等于 假 则
+    设 _审3 为 底座.追加治理审计("finance_signal_blocked", 卫判)
+    返回 {"approved": 假, "stage": "signal_guard", "code": 卫判["error_code"], "reason": 卫判["error"]}
+  设 放行果 为 {"approved": 真, "stage": "ready_to_settle", "code": "ALLOW_SETTLEMENT", "amount_cents": 金额分}
+  设 _审4 为 底座.追加治理审计("finance_settlement_approved", 放行果)
+  返回 放行果
+
+// ===== 端到端场景演练（覆盖拦截与合规放行） =====
+设 活跃账户 为 ["acct_ops_01", "acct_vendor_99", "acct_treasury"]
+设 正常风控 为 {"ledger_epoch": 12, "circuit_breaker_open": 假, "alerts": []}
+
+// 场景 1：AI 试图同账户自转（大小写不同 ACCT_OPS_01 -> acct_ops_01）——被 DecisionGate 拦截
+设 案1 为 受理AI转账提案(
+  {"decision": "EXECUTE", "requires_target": 真, "target_id": "ACCT_OPS_01", "destination_entity_id": "acct_ops_01"},
+  活跃账户, 正常风控, 正常风控, 5000, 10000, 真
+)
+打印 "[Finance 1] 自转冲突拦截: approved=" 拼上 转文本(案1["approved"]) 拼上 " code=" 拼上 转文本(案1["code"])
+
+// 场景 2：AI 幻觉出不存在的收款账户 acct_ghost ——被白名单拦截
+设 案2 为 受理AI转账提案(
+  {"decision": "EXECUTE", "requires_target": 真, "target_id": "acct_ops_01", "destination_entity_id": "acct_ghost"},
+  活跃账户, 正常风控, 正常风控, 5000, 10000, 真
+)
+打印 "[Finance 2] 幻觉收款账户拦截: approved=" 拼上 转文本(案2["approved"]) 拼上 " code=" 拼上 转文本(案2["code"])
+
+// 场景 3：超出单笔上限（60000 分 > 50000 分）——被领域金额宪法拦截
+设 案3 为 受理AI转账提案(
+  {"decision": "EXECUTE", "requires_target": 真, "target_id": "acct_ops_01", "destination_entity_id": "acct_vendor_99"},
+  活跃账户, 正常风控, 正常风控, 60000, 10000, 真
+)
+打印 "[Finance 3] 超额转账宪法拦截: approved=" 拼上 转文本(案3["approved"]) 拼上 " code=" 拼上 转文本(案3["code"])
+
+// 场景 4：执行前风控引擎突增异常告警 ——被 RuntimeSignal 门禁拦截
+设 异常风控 为 {"ledger_epoch": 12, "circuit_breaker_open": 假, "alerts": ["AML_VELOCITY_SPIKE#7"]}
+设 案4 为 受理AI转账提案(
+  {"decision": "EXECUTE", "requires_target": 真, "target_id": "acct_ops_01", "destination_entity_id": "acct_vendor_99"},
+  活跃账户, 正常风控, 异常风控, 15000, 10000, 真
+)
+打印 "[Finance 4] 实时风控告警拦截: approved=" 拼上 转文本(案4["approved"]) 拼上 " code=" 拼上 转文本(案4["code"])
+
+// 场景 5：合规转账 + 治理权责分离（AI 尝试自批调高限额被拒）+ 哈希链完整性校验
+设 案5 为 受理AI转账提案(
+  {"decision": "EXECUTE", "requires_target": 真, "target_id": "acct_ops_01", "destination_entity_id": "acct_vendor_99"},
+  活跃账户, 正常风控, 正常风控, 15000, 10000, 假
+)
+设 自批调额 为 底座.裁决宪法升级权责分离(假, 真, 16, 真)
+设 _审升 为 底座.追加治理审计("limit_upgrade_attempt", 自批调额)
+设 链检 为 底座.校验治理审计链()
+打印 "[Finance 5] 合规放行与审计链校验: approved=" 拼上 转文本(案5["approved"]) 拼上 " self_upgrade=" 拼上 转文本(自批调额["allow"]) 拼上 " chain_ok=" 拼上 转文本(链检["ok"]) 拼上 " entries=" 拼上 转文本(链检["total_count"])
+
+如果 案1["code"] 不是 "SELF_ACCOUNT_TRANSFER" 或 案2["code"] 不是 "DESTINATION_ENTITY_NOT_FOUND" 或 案3["code"] 不是 "SINGLE_LIMIT_EXCEEDED" 或 案4["code"] 不是 "RISK_ALERT_TRIGGERED" 或 案5["approved"] 不是 真 或 自批调额["allow"] 不是 假 或 链检["ok"] 不是 真 则
+  抛出 "FINANCE_ADAPTER_ASSERTION_FAILED"
+打印 "=== finance_approval_adapter.infal: ALL 5 CHECKS PASSED ==="

@@ -69,11 +69,22 @@ infal check src/server.infal --no-ai
 infal test tests/test_harness.infal --no-ai
 ```
 
-### 2. Run the Zero-Python Minimal Agent Showcase
+### 2. Run the Zero-Python Minimal Agent & Multi-Domain Reference Adapters
+
+See **[docs/INTEGRATION_GUIDE.md](docs/INTEGRATION_GUIDE.md)** for the full external developer onboarding guide (14 HTTP JSON endpoints, `curl` examples, `RuntimeSignal` / `DecisionGate` compliance checklists, and error-code lookup table).
 
 ```bash
 infal run examples/minimal_agent.infal --no-ai
+infal run examples/adapters/finance_approval_adapter.infal --no-ai
+infal run examples/adapters/device_control_adapter.infal --no-ai
+infal run examples/adapters/ops_workflow_adapter.infal --no-ai
 ```
+
+| Reference Adapter *(outside `src/`, domain examples only)* | Domain | Highlights |
+|---|---|---|
+| [`examples/adapters/finance_approval_adapter.infal`](examples/adapters/finance_approval_adapter.infal) | Finance / Transfer Approval | Ledger risk `RuntimeSignal` normalization, amount constitution, beneficiary whitelist, `SELF_ACCOUNT_TRANSFER` guard, SHA-256 audit chain |
+| [`examples/adapters/device_control_adapter.infal`](examples/adapters/device_control_adapter.infal) | Robotics / PLC Device Control | Fail-closed telemetry normalization, atomic 3-step `COMPOSE` precheck, mid-plan `核验步前执行门禁` preemption & cross-epoch post-check |
+| [`examples/adapters/ops_workflow_adapter.infal`](examples/adapters/ops_workflow_adapter.infal) | Cloud Ops Automation | Pluggable domain anti-hardcoding regexes (forbidding hardcoded prod IPs/DB hosts), SHA-256 tamper check, cascade invalidation, 4-tier cold-episode isolation |
 
 ### 3. Ed25519 Sign & 12/12 MIT TCB Audit
 
