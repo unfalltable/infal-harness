@@ -15,7 +15,7 @@
 引入 "../../src/mod.infal" 作为 底座
 
 // 上层设备适配职责：把传感器/控制器原始遥测严格归一化为 CONTRACT.md §2.1 定义的 RuntimeSignal
-// 任何字段缺失、非布尔急停标志或通信断连一律 Fail-Closed 映射为 halted=真
+// 任何字段缺失、非布尔标志、非列表 faults 或含非法故障元素一律 Fail-Closed 映射为 halted=真（绝不静默丢弃成空数组！）
 定义方法 归一化设备遥测，纯函数，接收（原始遥测 为 任意），返回 字典<文本, 任意>
   设 遥测 为 净化(原始遥测)
   如果 type.of(遥测) 不是 "map" 则
@@ -28,14 +28,22 @@
   如果 map.has(遥测, "estop_latched") 等于 假 或 type.of(遥测["estop_latched"]) 不是 "bool" 则
     返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["ESTOP_STATE_INVALID"], "reason": "急停状态字段非法"}
   设 停机 为 遥测["estop_latched"]
+  如果 map.has(遥测, "faults") 等于 假 或 type.of(遥测["faults"]) 不是 "list" 则
+    返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["FAULTS_FIELD_INVALID"], "reason": "设备故障列表缺失或非列表类型"}
+  设 原故 为 遥测["faults"]
+  如果 list.len(原故) 超过 256 则
+    返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["FAULTS_OVERFLOW"], "reason": "设备故障条数超过 256 条上限"}
   可变 事故们(列表<文本>) 为 []
-  如果 map.has(遥测, "faults") 等于 真 且 type.of(遥测["faults"]) 等于 "list" 则
-    设 原故 为 遥测["faults"]
-    可变 序(整数) 为 0
-    当 序 低于 list.len(原故) 时
-      如果 type.of(原故[序]) 等于 "str" 且 str.len(str.trim(转文本(原故[序]))) 至少 1 则
-        向 事故们 追加 str.trim(转文本(原故[序]))
-      把 序 改为 序 加上 1
+  可变 序(整数) 为 0
+  当 序 低于 list.len(原故) 时
+    设 项 为 原故[序]
+    如果 type.of(项) 不是 "str" 则
+      返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["FAULTS_ITEM_INVALID"], "reason": "设备故障列表含非字符串元素"}
+    设 洁项 为 str.trim(转文本(项))
+    如果 str.len(洁项) 低于 1 或 str.len(洁项) 超过 256 则
+      返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["FAULTS_ITEM_INVALID"], "reason": "设备故障列表含空白或超长元素"}
+    向 事故们 追加 洁项
+    把 序 改为 序 加上 1
   如果 停机 等于 真 则
     返回 {"halted": 真, "epoch": 代次, "incident_tokens": 事故们, "reason": "硬件急停锁存生效"}
   返回 {"halted": 假, "epoch": 代次, "incident_tokens": 事故们}
@@ -77,6 +85,13 @@
 设 急停重试 为 底座.裁决闭环重试预算(0, 5, 真, 真)
 打印 "[Device 4-5] 执行后闭环拦截与急停零重试: post_code=" 拼上 转文本(后验门["error_code"]) 拼上 " epoch_changed=" 拼上 转文本(后验门["epoch_changed"]) 拼上 " estop_retry=" 拼上 转文本(急停重试["retry"])
 
-如果 坏验["ok"] 不是 真 或 坏门["error_code"] 不是 "ABORT_ESTOP_ACTIVE" 或 预审好["ok"] 不是 真 或 预审坏["error_code"] 不是 "SELF_PLACEMENT_FORBIDDEN" 或 步1门["allow_exec"] 不是 真 或 步2取消门["error_code"] 不是 "ABORT_ESTOP_ACTIVE" 或 步3保静门["hold_no_op"] 不是 真 或 后验门["error_code"] 不是 "COLLISION_DETECTED" 或 急停重试["retry"] 不是 假 则
+// 场景 6：异常 faults 字段（非列表 / 非字符串元素 / 空白项）绝不可静默清空，必须 Fail-Closed 停机阻断
+设 脏故1 为 归一化设备遥测({"online": 真, "reset_epoch": 3, "estop_latched": 假, "faults": "OVERHEAT"})
+设 脏故2 为 归一化设备遥测({"online": 真, "reset_epoch": 3, "estop_latched": 假, "faults": [404]})
+设 脏故3 为 归一化设备遥测({"online": 真, "reset_epoch": 3, "estop_latched": 假, "faults": ["   "]})
+设 脏门1 为 底座.裁决执行前信号门禁(基线信号, 脏故1, 脏故1, 假, "DEVICE_FAULT_DETECTED")
+打印 "[Device 6] 异常故障字段 Fail-Closed 拦截: f1_halted=" 拼上 转文本(脏故1["halted"]) 拼上 " f2_halted=" 拼上 转文本(脏故2["halted"]) 拼上 " f3_halted=" 拼上 转文本(脏故3["halted"]) 拼上 " gate_code=" 拼上 转文本(脏门1["error_code"])
+
+如果 坏验["ok"] 不是 真 或 坏门["error_code"] 不是 "ABORT_ESTOP_ACTIVE" 或 预审好["ok"] 不是 真 或 预审坏["error_code"] 不是 "SELF_PLACEMENT_FORBIDDEN" 或 步1门["allow_exec"] 不是 真 或 步2取消门["error_code"] 不是 "ABORT_ESTOP_ACTIVE" 或 步3保静门["hold_no_op"] 不是 真 或 后验门["error_code"] 不是 "COLLISION_DETECTED" 或 急停重试["retry"] 不是 假 或 脏故1["halted"] 不是 真 或 脏故2["halted"] 不是 真 或 脏故3["halted"] 不是 真 或 脏门1["error_code"] 不是 "ABORT_ESTOP_ACTIVE" 则
   抛出 "DEVICE_ADAPTER_ASSERTION_FAILED"
-打印 "=== device_control_adapter.infal: ALL 5 CHECKS PASSED ==="
+打印 "=== device_control_adapter.infal: ALL 6 CHECKS PASSED ==="

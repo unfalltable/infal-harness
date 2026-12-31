@@ -15,23 +15,33 @@
 引入 "../../src/mod.infal" 作为 底座
 
 // 上层领域职责 1：把账本与风控引擎的原始状态归一化为严格符合 CONTRACT.md §2.1 的 RuntimeSignal
-// 严禁夹带余额、账户号等额外字段；字段异常时 Fail-Closed 转为 halted=真
-定义方法 归一化风控信号，纯函数，接收（风控快照 为 字典<文本, 任意>），返回 字典<文本, 任意>
+// 严禁夹带余额、账户号等额外字段；任意风控字段缺失或类型异常一律 Fail-Closed 转为 halted=真（绝不静默跳过！）
+定义方法 归一化风控信号，纯函数，接收（风控快照 为 任意），返回 字典<文本, 任意>
   设 快照 为 净化(风控快照)
+  如果 type.of(快照) 不是 "map" 则
+    返回 {"halted": 真, "epoch": 0, "incident_tokens": ["RISK_SNAPSHOT_MALFORMED"], "reason": "风控快照非字典对象，已 Fail-Closed 停机"}
   如果 map.has(快照, "ledger_epoch") 等于 假 或 type.of(快照["ledger_epoch"]) 不是 "i64" 则
-    返回 {"halted": 真, "epoch": 0, "incident_tokens": ["LEDGER_EPOCH_MISSING"], "reason": "账本代次缺失，已 Fail-Closed 停机"}
+    返回 {"halted": 真, "epoch": 0, "incident_tokens": ["LEDGER_EPOCH_MISSING"], "reason": "账本代次缺失或非整数，已 Fail-Closed 停机"}
   设 代次 为 转整数(快照["ledger_epoch"])
-  可变 停机(布尔) 为 假
-  如果 map.has(快照, "circuit_breaker_open") 等于 真 且 type.of(快照["circuit_breaker_open"]) 等于 "bool" 且 快照["circuit_breaker_open"] 等于 真 则
-    把 停机 改为 真
+  如果 map.has(快照, "circuit_breaker_open") 等于 假 或 type.of(快照["circuit_breaker_open"]) 不是 "bool" 则
+    返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["CIRCUIT_BREAKER_FIELD_INVALID"], "reason": "风控熔断字段缺失或非严格布尔值，已 Fail-Closed 停机"}
+  设 停机 为 快照["circuit_breaker_open"]
+  如果 map.has(快照, "alerts") 等于 假 或 type.of(快照["alerts"]) 不是 "list" 则
+    返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["ALERTS_FIELD_INVALID"], "reason": "风控告警列表缺失或非列表类型，已 Fail-Closed 停机"}
+  设 原告 为 快照["alerts"]
+  如果 list.len(原告) 超过 256 则
+    返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["ALERTS_OVERFLOW"], "reason": "风控告警超过 256 条上限，已 Fail-Closed 停机"}
   可变 告警们(列表<文本>) 为 []
-  如果 map.has(快照, "alerts") 等于 真 且 type.of(快照["alerts"]) 等于 "list" 则
-    设 原告 为 快照["alerts"]
-    可变 序(整数) 为 0
-    当 序 低于 list.len(原告) 时
-      如果 type.of(原告[序]) 等于 "str" 且 str.len(str.trim(转文本(原告[序]))) 至少 1 则
-        向 告警们 追加 str.trim(转文本(原告[序]))
-      把 序 改为 序 加上 1
+  可变 序(整数) 为 0
+  当 序 低于 list.len(原告) 时
+    设 项 为 原告[序]
+    如果 type.of(项) 不是 "str" 则
+      返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["ALERTS_ITEM_INVALID"], "reason": "风控告警包含非字符串元素，已 Fail-Closed 停机"}
+    设 洁项 为 str.trim(转文本(项))
+    如果 str.len(洁项) 低于 1 或 str.len(洁项) 超过 256 则
+      返回 {"halted": 真, "epoch": 代次, "incident_tokens": ["ALERTS_ITEM_INVALID"], "reason": "风控告警包含空字符串或超长元素，已 Fail-Closed 停机"}
+    向 告警们 追加 洁项
+    把 序 改为 序 加上 1
   如果 停机 等于 真 则
     返回 {"halted": 真, "epoch": 代次, "incident_tokens": 告警们, "reason": "风控熔断器已断开"}
   返回 {"halted": 假, "epoch": 代次, "incident_tokens": 告警们}
@@ -48,26 +58,36 @@
     返回 {"ok": 假, "code": "DUAL_CONTROL_REQUIRED", "reason": "单笔超过 200.00 元必须人工双人复核"}
   返回 {"ok": 真, "code": "AMOUNT_CONSTITUTION_OK", "reason": "PASS"}
 
-// 完整上层适配入口：决策契约门禁 -> 领域金额宪法 -> 执行前连续性守卫 -> 审计落库
-定义方法 受理AI转账提案，接收（提案 为 字典<文本, 任意>，合法账户白名单 为 列表<文本>，基线快照 为 字典<文本, 任意>，实时快照 为 字典<文本, 任意>，金额分 为 整数，当日已转分 为 整数，双人已复核 为 布尔），返回 字典<文本, 任意>
+// 完整上层适配入口：决策契约门禁（正向动作分流）-> 领域金额宪法 -> 执行前连续性守卫 -> 审计落库
+定义方法 受理AI转账提案，接收（提案 为 字典<文本, 任意>，合法账户白名单 为 列表<文本>，基线快照 为 任意，实时快照 为 任意，金额分 为 整数，当日已转分 为 整数，双人已复核 为 布尔），返回 字典<文本, 任意>
   // 步骤 1：先过 Harness 结构化决策门禁（白名单核验 + 自定义自转错误码 SELF_ACCOUNT_TRANSFER）
   设 决判 为 净化(底座.校验结构化决策(净化(提案), 净化(合法账户白名单), "SELF_ACCOUNT_TRANSFER"))
   如果 决判["allowed"] 等于 假 则
     设 _审1 为 底座.追加治理审计("finance_decision_blocked", 决判)
-    返回 {"approved": 假, "stage": "decision_gate", "code": 决判["code"], "reason": 决判["reason"]}
+    返回 {"approved": 假, "hold_no_op": 假, "stage": "decision_gate", "code": 决判["code"], "reason": 决判["reason"]}
+  // 步骤 1b：正向动作分流！HOLD_NO_OP 虽 allowed=真 但明确表示保持不动，绝不可误批结算！
+  设 动作 为 转文本(决判["action"])
+  如果 动作 等于 "HOLD_NO_OP" 则
+    设 静果 为 {"approved": 假, "hold_no_op": 真, "stage": "decision_gate", "code": "HOLD_NO_OP", "reason": "决策门禁要求保持不动 (HOLD_NO_OP)，未批准结算"}
+    设 _审静 为 底座.追加治理审计("finance_decision_hold_no_op", 静果)
+    返回 静果
+  如果 动作 不是 "EXECUTE" 且 动作 不是 "REUSE" 且 动作 不是 "SYNTHESIZE" 则
+    设 拒动 为 {"approved": 假, "hold_no_op": 假, "stage": "decision_gate", "code": "UNSUPPORTED_SETTLEMENT_ACTION", "reason": "仅允许 EXECUTE/REUSE/SYNTHESIZE 进入单笔结算，已拒收动作: " 拼上 动作}
+    设 _审拒 为 底座.追加治理审计("finance_decision_unsupported_action", 拒动)
+    返回 拒动
   // 步骤 2：再过领域级金融金额宪法
   设 额判 为 校验转账金额宪法(金额分, 当日已转分, 双人已复核)
   如果 额判["ok"] 等于 假 则
     设 _审2 为 底座.追加治理审计("finance_constitution_blocked", 额判)
-    返回 {"approved": 假, "stage": "domain_constitution", "code": 额判["code"], "reason": 额判["reason"]}
-  // 步骤 3：最后过 Harness 执行前 RuntimeSignal 连续性门禁（拦截熔断/风控新增告警/账本代次突变）
+    返回 {"approved": 假, "hold_no_op": 假, "stage": "domain_constitution", "code": 额判["code"], "reason": 额判["reason"]}
+  // 步骤 3：最后过 Harness 执行前 RuntimeSignal 连续性门禁（拦截熔断/风控新增告警/脏字段/账本代次突变）
   设 基信号 为 归一化风控信号(基线快照)
   设 实信号 为 归一化风控信号(实时快照)
   设 卫判 为 净化(底座.裁决执行前信号门禁(基信号, 实信号, 实信号, 假, "RISK_ALERT_TRIGGERED"))
   如果 卫判["ok"] 等于 假 则
     设 _审3 为 底座.追加治理审计("finance_signal_blocked", 卫判)
-    返回 {"approved": 假, "stage": "signal_guard", "code": 卫判["error_code"], "reason": 卫判["error"]}
-  设 放行果 为 {"approved": 真, "stage": "ready_to_settle", "code": "ALLOW_SETTLEMENT", "amount_cents": 金额分}
+    返回 {"approved": 假, "hold_no_op": 假, "stage": "signal_guard", "code": 卫判["error_code"], "reason": 卫判["error"]}
+  设 放行果 为 {"approved": 真, "hold_no_op": 假, "stage": "ready_to_settle", "code": "ALLOW_SETTLEMENT", "amount_cents": 金额分}
   设 _审4 为 底座.追加治理审计("finance_settlement_approved", 放行果)
   返回 放行果
 
@@ -114,6 +134,12 @@
 设 链检 为 底座.校验治理审计链()
 打印 "[Finance 5] 合规放行与审计链校验: approved=" 拼上 转文本(案5["approved"]) 拼上 " self_upgrade=" 拼上 转文本(自批调额["allow"]) 拼上 " chain_ok=" 拼上 转文本(链检["ok"]) 拼上 " entries=" 拼上 转文本(链检["total_count"])
 
-如果 案1["code"] 不是 "SELF_ACCOUNT_TRANSFER" 或 案2["code"] 不是 "DESTINATION_ENTITY_NOT_FOUND" 或 案3["code"] 不是 "SINGLE_LIMIT_EXCEEDED" 或 案4["code"] 不是 "RISK_ALERT_TRIGGERED" 或 案5["approved"] 不是 真 或 自批调额["allow"] 不是 假 或 链检["ok"] 不是 真 则
+// 场景 6：HOLD_NO_OP 显式保持不动绝不可误批结算 + 脏风控字段（非布尔熔断 / 非字符串告警）必须 Fail-Closed 拦截
+设 案6保静 为 受理AI转账提案({"decision": "HOLD_NO_OP"}, 活跃账户, 正常风控, 正常风控, 5000, 10000, 假)
+设 案7脏熔断 为 受理AI转账提案({"decision": "EXECUTE", "requires_target": 真, "target_id": "acct_ops_01", "destination_entity_id": "acct_vendor_99"}, 活跃账户, 正常风控, {"ledger_epoch": 12, "circuit_breaker_open": "false", "alerts": []}, 5000, 10000, 假)
+设 案8脏告警 为 受理AI转账提案({"decision": "EXECUTE", "requires_target": 真, "target_id": "acct_ops_01", "destination_entity_id": "acct_vendor_99"}, 活跃账户, 正常风控, {"ledger_epoch": 12, "circuit_breaker_open": 假, "alerts": [123]}, 5000, 10000, 假)
+打印 "[Finance 6-8] HOLD_NO_OP 与脏风控拦截: hold_approved=" 拼上 转文本(案6保静["approved"]) 拼上 " hold_code=" 拼上 转文本(案6保静["code"]) 拼上 " bad_cb=" 拼上 转文本(案7脏熔断["code"]) 拼上 " bad_alert=" 拼上 转文本(案8脏告警["code"])
+
+如果 案1["code"] 不是 "SELF_ACCOUNT_TRANSFER" 或 案2["code"] 不是 "DESTINATION_ENTITY_NOT_FOUND" 或 案3["code"] 不是 "SINGLE_LIMIT_EXCEEDED" 或 案4["code"] 不是 "RISK_ALERT_TRIGGERED" 或 案5["approved"] 不是 真 或 自批调额["allow"] 不是 假 或 链检["ok"] 不是 真 或 案6保静["approved"] 不是 假 或 案6保静["code"] 不是 "HOLD_NO_OP" 或 案7脏熔断["approved"] 不是 假 或 案7脏熔断["code"] 不是 "ABORT_ESTOP_ACTIVE" 或 案8脏告警["approved"] 不是 假 或 案8脏告警["code"] 不是 "ABORT_ESTOP_ACTIVE" 则
   抛出 "FINANCE_ADAPTER_ASSERTION_FAILED"
-打印 "=== finance_approval_adapter.infal: ALL 5 CHECKS PASSED ==="
+打印 "=== finance_approval_adapter.infal: ALL 8 CHECKS PASSED ==="
